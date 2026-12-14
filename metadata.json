@@ -1,0 +1,6 @@
+{
+  "name": "FolioDesk",
+  "description": "Offline office suite, Markdown & code studio, universal e-book reader, and hybrid offline/Gemini AI document & junk analyzer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
