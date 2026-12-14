@@ -35,7 +35,8 @@ data class PdfVirtualPage(
     val totalSubPages: Int,
     val region: RectF,
     val label: String,
-    val detectedSpreadHint: Boolean = false
+    val detectedSpreadHint: Boolean = false,
+    val aspectRatio: Float = 0.707f
 )
 
 data class PdfPageLayoutAnalysis(
@@ -163,10 +164,11 @@ object PdfSmartEngine {
         var vIdx = 0
 
         for (p in 0 until count) {
+            val (pw, ph) = renderer.openPage(p).use { it.width to it.height }
+            val pageAspect = (pw.toFloat() / ph.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 2.8f)
+
             val effectiveMode = if (mode == PdfLayoutMode.AUTO) {
-                val (w, h) = renderer.openPage(p).use { it.width to it.height }
-                val aspect = w.toFloat() / h.coerceAtLeast(1).toFloat()
-                if (aspect >= 1.15f) {
+                if (pageAspect >= 1.15f) {
                     // Analyze gutter on wide pages to confirm 2-up spread vs 4-up grid
                     if (p < 12) {
                         val analysis = analyzePhysicalPage(renderer, p)
@@ -185,18 +187,24 @@ object PdfSmartEngine {
                 mode
             }
 
+            fun virtualAspect(rect: RectF): Float =
+                (pageAspect * rect.width() / rect.height().coerceAtLeast(0.01f)).coerceIn(0.45f, 2.4f)
+
             when (effectiveMode) {
                 PdfLayoutMode.SPLIT_2UP_LTR -> {
                     val splitX = if (p < 12) analyzePhysicalPage(renderer, p).splitCenterXFrac else 0.5f
+                    val r1 = RectF(0f, 0f, splitX, 1f)
+                    val r2 = RectF(splitX, 0f, 1f, 1f)
                     result.add(
                         PdfVirtualPage(
                             virtualIndex = vIdx++,
                             physicalPageIndex = p,
                             subPageIndex = 0,
                             totalSubPages = 2,
-                            region = RectF(0f, 0f, splitX, 1f),
+                            region = r1,
                             label = "${p + 1}A",
-                            detectedSpreadHint = true
+                            detectedSpreadHint = true,
+                            aspectRatio = virtualAspect(r1)
                         )
                     )
                     result.add(
@@ -205,23 +213,27 @@ object PdfSmartEngine {
                             physicalPageIndex = p,
                             subPageIndex = 1,
                             totalSubPages = 2,
-                            region = RectF(splitX, 0f, 1f, 1f),
+                            region = r2,
                             label = "${p + 1}B",
-                            detectedSpreadHint = true
+                            detectedSpreadHint = true,
+                            aspectRatio = virtualAspect(r2)
                         )
                     )
                 }
                 PdfLayoutMode.SPLIT_2UP_RTL -> {
                     val splitX = if (p < 12) analyzePhysicalPage(renderer, p).splitCenterXFrac else 0.5f
+                    val r1 = RectF(splitX, 0f, 1f, 1f)
+                    val r2 = RectF(0f, 0f, splitX, 1f)
                     result.add(
                         PdfVirtualPage(
                             virtualIndex = vIdx++,
                             physicalPageIndex = p,
                             subPageIndex = 0,
                             totalSubPages = 2,
-                            region = RectF(splitX, 0f, 1f, 1f),
+                            region = r1,
                             label = "${p + 1}R",
-                            detectedSpreadHint = true
+                            detectedSpreadHint = true,
+                            aspectRatio = virtualAspect(r1)
                         )
                     )
                     result.add(
@@ -230,9 +242,10 @@ object PdfSmartEngine {
                             physicalPageIndex = p,
                             subPageIndex = 1,
                             totalSubPages = 2,
-                            region = RectF(0f, 0f, splitX, 1f),
+                            region = r2,
                             label = "${p + 1}L",
-                            detectedSpreadHint = true
+                            detectedSpreadHint = true,
+                            aspectRatio = virtualAspect(r2)
                         )
                     )
                 }
@@ -255,21 +268,24 @@ object PdfSmartEngine {
                                 totalSubPages = 4,
                                 region = rect,
                                 label = lbl,
-                                detectedSpreadHint = true
+                                detectedSpreadHint = true,
+                                aspectRatio = virtualAspect(rect)
                             )
                         )
                     }
                 }
                 else -> {
+                    val full = RectF(0f, 0f, 1f, 1f)
                     result.add(
                         PdfVirtualPage(
                             virtualIndex = vIdx++,
                             physicalPageIndex = p,
                             subPageIndex = 0,
                             totalSubPages = 1,
-                            region = RectF(0f, 0f, 1f, 1f),
+                            region = full,
                             label = "${p + 1}",
-                            detectedSpreadHint = false
+                            detectedSpreadHint = false,
+                            aspectRatio = pageAspect
                         )
                     )
                 }

@@ -66,6 +66,27 @@ enum class SlideThemePreset(val labelUk: String, val labelEn: String) {
     ROYAL_NAVY("Глибокий синій", "Royal Navy")
 }
 
+enum class SlideVisualKind { TEXT_SHAPE, IMAGE, TABLE }
+
+data class SlideVisualElement(
+    val kind: SlideVisualKind = SlideVisualKind.TEXT_SHAPE,
+    val xFrac: Float = 0.06f,
+    val yFrac: Float = 0.08f,
+    val wFrac: Float = 0.88f,
+    val hFrac: Float = 0.2f,
+    val text: String = "",
+    val isBold: Boolean = false,
+    val isItalic: Boolean = false,
+    val fontSizeSp: Float = 16f,
+    val textColorHex: String = "",
+    val fillColorHex: String = "",
+    val borderColorHex: String = "",
+    val shapeType: String = "rect",
+    val align: BlockAlign = BlockAlign.START,
+    val imagePath: String = "",
+    val tableRows: List<List<String>> = emptyList()
+)
+
 data class SlideItem(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -78,7 +99,13 @@ data class SlideItem(
     val statValue: String = "",
     val statLabel: String = "",
     val imagePath: String = "",
-    val imageCaption: String = ""
+    val imageCaption: String = "",
+    val aspectRatio: Float = 16f / 9f,
+    val backgroundColorHex: String = "",
+    val backgroundImagePath: String = "",
+    val elements: List<SlideVisualElement> = emptyList(),
+    val extraImagePaths: List<String> = emptyList(),
+    val tables: List<List<List<String>>> = emptyList()
 )
 
 data class SlideDeckData(
@@ -182,16 +209,96 @@ object OfficeDocumentEngine {
         return null
     }
 
+    fun readDocxFile(file: File, mediaOutputDir: File? = null): List<RichBlock> {
+        if (!file.exists() || file.length() == 0L) return listOf(RichBlock(text = ""))
+        if (LegacyAndArchiveFormatEngine.isOle2Binary(file)) {
+            return LegacyAndArchiveFormatEngine.readLegacyDoc(file)
+        }
+        if (isZipArchive(file)) {
+            val entries = unzipFileEntries(file)
+            if (entries.isNotEmpty()) {
+                return readDocxFromEntries(entries, mediaOutputDir)
+            }
+        }
+        val bytes = runCatching { file.readBytes() }.getOrElse { return listOf(RichBlock(text = "")) }
+        return readNonZipDocumentBytes(bytes)
+    }
+
     fun readDocx(input: InputStream, mediaOutputDir: File? = null): List<RichBlock> {
-        val entries = unzipEntries(input)
+        val rawBytes = runCatching { input.readBytes() }.getOrElse { return listOf(RichBlock(text = "")) }
+        if (rawBytes.isEmpty()) return listOf(RichBlock(text = ""))
+        val entries = unzipEntries(rawBytes.inputStream())
+        if (entries.isNotEmpty()) {
+            return readDocxFromEntries(entries, mediaOutputDir)
+        }
+        return readNonZipDocumentBytes(rawBytes)
+    }
+
+    private fun readNonZipDocumentBytes(rawBytes: ByteArray): List<RichBlock> {
+        if (rawBytes.size >= 8) {
+            val oleMagic = byteArrayOf(
+                0xD0.toByte(), 0xCF.toByte(), 0x11.toByte(), 0xE0.toByte(),
+                0xA1.toByte(), 0xB1.toByte(), 0x1A.toByte(), 0xE1.toByte()
+            )
+            if (rawBytes.copyOfRange(0, 8).contentEquals(oleMagic)) {
+                val tmp = runCatching { File.createTempFile("doc_ole_", ".doc").apply { writeBytes(rawBytes) } }.getOrNull()
+                if (tmp != null) {
+                    return try {
+                        LegacyAndArchiveFormatEngine.readLegacyDoc(tmp)
+                    } finally {
+                        tmp.delete()
+                    }
+                }
+            }
+        }
+        val text = decodeTextBytes(rawBytes)
+        val sample = text.trimStart().take(1500).lowercase()
+        return when {
+            sample.startsWith("{\\rtf") -> readRtf(text)
+            "<w:worddocument" in sample || "progid=\"word.document\"" in sample || "wordprocessingml" in sample -> {
+                val paras = extractXmlParagraphRuns(text).ifEmpty { extractXmlTextRegexFallback(text) }
+                if (paras.isNotEmpty()) paras.map { RichBlock(text = it) } else listOf(RichBlock(text = ""))
+            }
+            "<html" in sample || "<!doctype html" in sample || "<body" in sample || "content-type: text/html" in sample -> {
+                parseHtmlToRichBlocks(text)
+            }
+            text.isNotBlank() -> {
+                text.replace("\r\n", "\n").replace('\r', '\n')
+                    .split(Regex("\n+"))
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .map { RichBlock(text = it) }
+                    .ifEmpty { listOf(RichBlock(text = "")) }
+            }
+            else -> listOf(RichBlock(text = ""))
+        }
+    }
+
+    private fun readDocxFromEntries(entries: Map<String, ByteArray>, mediaOutputDir: File? = null): List<RichBlock> {
         val rootRels = parseRelationshipsFull(findTextEntry(entries, "_rels/.rels"))
+        val contentTypesXml = findTextEntry(entries, "[Content_Types].xml").orEmpty()
+        val mainDocFromCt = Regex(
+            """PartName=["']/?([^"']+)["'][^>]*ContentType=["'][^"']*wordprocessingml\.(?:document|template)\.main""",
+            RegexOption.IGNORE_CASE
+        ).find(contentTypesXml)?.groupValues?.get(1)?.trimStart('/')
+
         val mainDocPath = rootRels.firstOrNull {
             !it.isExternal && it.type.contains("officeDocument", ignoreCase = true)
         }?.let { resolveZipTarget("", it.target) }
-            ?.takeIf { findEntry(entries, it) != null }
-            ?: listOf("word/document.xml", "word/document2.xml").firstOrNull { findEntry(entries, it) != null }
+            ?.let { findEntryKey(entries, it) }
+            ?: mainDocFromCt?.let { findEntryKey(entries, it) }
+            ?: listOf("word/document.xml", "word/document2.xml").firstNotNullOfOrNull { findEntryKey(entries, it) }
             ?: entries.keys.firstOrNull { it.lowercase().matches(Regex("word/document\\d*\\.xml")) }
-            ?: return listOf(RichBlock(text = ""))
+            ?: entries.keys.firstOrNull { k ->
+                val l = k.lowercase()
+                l.startsWith("word/") && l.endsWith(".xml") && !l.contains("_rels") &&
+                    (decodeXmlBytes(entries[k] ?: ByteArray(0)).contains("<w:body", ignoreCase = true))
+            }
+
+        if (mainDocPath == null) {
+            val afChunkBlocks = extractAfChunkBlocks(entries)
+            return if (afChunkBlocks.isNotEmpty()) afChunkBlocks else listOf(RichBlock(text = ""))
+        }
 
         val xml = findTextEntry(entries, mainDocPath) ?: return listOf(RichBlock(text = ""))
         val docDir = mainDocPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
@@ -223,7 +330,7 @@ object OfficeDocumentEngine {
         val blocks = mutableListOf<RichBlock>()
         runCatching {
             val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
-            parser.setInput(StringReader(xml))
+            parser.setInput(StringReader(sanitizeXmlForPullParser(xml)))
 
             val pStack = ArrayDeque<DocxParagraphState>()
             var skipDepth = 0
@@ -387,6 +494,18 @@ object OfficeDocumentEngine {
                                         pStack.lastOrNull()?.textBuf?.append("\n")
                                     }
                                 }
+                                "altChunk" -> {
+                                    val rId = attr(parser, "id")
+                                    val target = relMap[rId]
+                                    if (!target.isNullOrBlank()) {
+                                        val resolved = resolveZipTarget(docDir, target)
+                                        val chunkKey = findEntryKey(entries, resolved)
+                                        val chunkBytes = chunkKey?.let { entries[it] }
+                                        if (chunkBytes != null) {
+                                            blocks.addAll(parseAltChunkBytes(chunkKey, chunkBytes))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -436,23 +555,37 @@ object OfficeDocumentEngine {
                 }
                 parser.next()
             }
+            while (pStack.isNotEmpty()) {
+                flushParagraphState(pStack.removeFirst())
+            }
         }
 
-        // Emergency fallback: if structured parsing missed text (e.g., text only in headers or unusual XML),
-        // safely extract visible <w:t> / <a:t> runs so a non-empty DOCX never shows blank.
-        val hasContent = blocks.any { it.kind == BlockKind.IMAGE || it.kind == BlockKind.TABLE || it.text.isNotBlank() }
+        // Emergency fallback: if structured parsing missed text (e.g., BOM, malformed XML, text in Fallback/altChunk/headers/diagrams),
+        // extract visible runs using pull parser AND pure-regex fallback so a non-empty DOCX never shows 0 chars.
+        val hasContent = blocks.any {
+            it.kind == BlockKind.IMAGE ||
+                (it.kind == BlockKind.TABLE && it.tableRows.any { r -> r.any { c -> c.isNotBlank() } }) ||
+                it.text.isNotBlank()
+        }
         if (!hasContent) {
+            val afChunks = extractAfChunkBlocks(entries)
+            if (afChunks.isNotEmpty()) return afChunks
+
             val fallbackXmls = buildList {
                 add(xml)
                 entries.entries
                     .filter { (k, _) ->
                         val l = k.lowercase()
-                        l.startsWith("word/header") || l.startsWith("word/footer") || l.startsWith("word/footnotes")
+                        l.startsWith("word/header") || l.startsWith("word/footer") ||
+                            l.startsWith("word/footnotes") || l.startsWith("word/endnotes") ||
+                            l.startsWith("word/comments") || l.startsWith("word/diagrams/")
                     }
                     .sortedBy { it.key }
-                    .forEach { add(it.value.toString(Charsets.UTF_8)) }
+                    .forEach { add(decodeXmlBytes(it.value)) }
             }
-            val extracted = fallbackXmls.flatMap { extractXmlParagraphRuns(it) }
+            val extracted = fallbackXmls.flatMap { rawXml ->
+                extractXmlParagraphRuns(rawXml).ifEmpty { extractXmlTextRegexFallback(rawXml) }
+            }
             if (extracted.isNotEmpty()) {
                 return extracted.map { RichBlock(text = it) }
             }
@@ -1185,90 +1318,20 @@ $sheetOverrides
 
     // ===================== PRESENTATIONS (.pptx) =====================
 
+    fun readPptxFile(file: File, mediaOutputDir: File? = null): SlideDeckData {
+        if (!file.exists() || file.length() == 0L) return SlideDeckData(listOf(SlideItem(title = "Slide 1", body = "")))
+        if (isZipArchive(file)) {
+            val entries = unzipFileEntries(file)
+            if (entries.isNotEmpty()) {
+                return PptxVisualEngine.readPptxFromEntries(entries, mediaOutputDir)
+            }
+        }
+        return file.inputStream().use { readPptx(it, mediaOutputDir) }
+    }
+
     fun readPptx(input: InputStream, mediaOutputDir: File? = null): SlideDeckData {
         val entries = unzipEntries(input)
-        val presRels = parseRelationshipsFull(findTextEntry(entries, "ppt/_rels/presentation.xml.rels"))
-        val relById = presRels.filter { !it.isExternal }.associateBy { it.id }
-
-        val orderedSlideRelIds = parsePresentationSlideRelIds(findTextEntry(entries, "ppt/presentation.xml"))
-        val slideKeys = orderedSlideRelIds
-            .mapNotNull { relId -> relById[relId]?.target }
-            .mapNotNull { target -> findEntryKey(entries, resolveZipTarget("ppt/", target)) }
-            .ifEmpty {
-                entries.keys
-                    .filter { it.lowercase().matches(Regex("ppt/slides/slide\\d+\\.xml")) }
-                    .sortedBy { Regex("\\d+").find(it)?.value?.toIntOrNull() ?: Int.MAX_VALUE }
-            }
-
-        mediaOutputDir?.mkdirs()
-
-        val slides = slideKeys.mapIndexed { idx, key ->
-            val slideFileName = key.substringAfterLast('/')
-            val slideDir = key.substringBeforeLast('/', "ppt/slides").let { if (it.isEmpty()) "" else "$it/" }
-            val slideNum = Regex("\\d+").find(slideFileName)?.value ?: "${idx + 1}"
-            val xml = entries[key]?.toString(Charsets.UTF_8) ?: ""
-
-            val relsPath = "${slideDir}_rels/$slideFileName.rels"
-            val slideRels = parseRelationshipsFull(findTextEntry(entries, relsPath))
-            val slideRelById = slideRels.filter { !it.isExternal }.associateBy { it.id }
-
-            val parsed = parsePptxSlideXml(xml)
-
-            // Include SmartArt diagram text if linked to slide
-            val diagramTexts = slideRels
-                .filter { !it.isExternal && it.type.contains("diagramData", ignoreCase = true) }
-                .flatMap { rel ->
-                    val dPath = resolveZipTarget(slideDir, rel.target)
-                    val dXml = findTextEntry(entries, dPath)
-                    if (dXml != null) extractPptxParagraphs(dXml) else emptyList()
-                }
-
-            val combinedBodyParts = buildList {
-                if (parsed.bodyChunks.isNotEmpty()) addAll(parsed.bodyChunks)
-                if (diagramTexts.isNotEmpty()) add(diagramTexts.joinToString("\n"))
-            }
-
-            val title = parsed.title.ifBlank { "Slide ${idx + 1}" }
-            val body = combinedBodyParts.joinToString("\n\n")
-
-            val notesRelTarget = slideRels.firstOrNull {
-                !it.isExternal && it.type.contains("notesSlide", ignoreCase = true)
-            }?.let { resolveZipTarget(slideDir, it.target) }
-            val notesXml = (notesRelTarget?.let { findTextEntry(entries, it) })
-                ?: findTextEntry(entries, "ppt/notesSlides/notesSlide$slideNum.xml")
-            val notes = notesXml?.let { extractPptxParagraphs(it).joinToString("\n") }.orEmpty()
-
-            // Extract embedded slide image if present
-            var extractedImgPath = ""
-            if (mediaOutputDir != null) {
-                val target = parsed.imageRelIds.firstNotNullOfOrNull { slideRelById[it]?.target }
-                    ?: slideRels.firstOrNull { !it.isExternal && isImagePath(it.target) }?.target
-                if (target != null) {
-                    val resolved = resolveZipTarget(slideDir, target)
-                    val fallbackMedia = "ppt/media/${target.substringAfterLast('/')}"
-                    val actualKey = findEntryKey(entries, resolved) ?: findEntryKey(entries, fallbackMedia)
-                    val bytes = actualKey?.let { entries[it] }
-                    val pathForExt = actualKey ?: resolved
-                    if (bytes != null && bytes.size in 64..18_000_000 && isImagePath(pathForExt)) {
-                        val ext = pathForExt.substringAfterLast('.', "png").lowercase()
-                        val outFile = File(mediaOutputDir, "pptx_s${idx + 1}_${bytes.size}.$ext")
-                        runCatching {
-                            if (!outFile.exists()) outFile.writeBytes(bytes)
-                            extractedImgPath = outFile.absolutePath
-                        }
-                    }
-                }
-            }
-
-            SlideItem(
-                title = title,
-                body = body,
-                notes = notes,
-                themePreset = parsed.suggestedTheme,
-                imagePath = extractedImgPath
-            )
-        }
-        return SlideDeckData(slides.ifEmpty { listOf(SlideItem(title = "Slide 1", body = "")) })
+        return PptxVisualEngine.readPptxFromEntries(entries, mediaOutputDir)
     }
 
     /**
@@ -1391,7 +1454,7 @@ $slideOverrides
 
     // ===================== HELPERS =====================
 
-    private fun attr(parser: XmlPullParser, localName: String): String {
+    internal fun attr(parser: XmlPullParser, localName: String): String {
         for (i in 0 until parser.attributeCount) {
             val aName = parser.getAttributeName(i)
             if (aName == localName || aName.substringAfter(':') == localName) {
@@ -1401,19 +1464,40 @@ $slideOverrides
         return ""
     }
 
-    private fun findEntryKey(entries: Map<String, ByteArray>, path: String): String? {
+    internal fun findEntryKey(entries: Map<String, ByteArray>, path: String): String? {
         val clean = path.replace('\\', '/').trimStart('/')
         if (entries.containsKey(clean)) return clean
         return entries.keys.firstOrNull { it.equals(clean, ignoreCase = true) }
     }
 
-    private fun findEntry(entries: Map<String, ByteArray>, path: String): ByteArray? =
+    internal fun findEntry(entries: Map<String, ByteArray>, path: String): ByteArray? =
         findEntryKey(entries, path)?.let { entries[it] }
 
-    private fun findTextEntry(entries: Map<String, ByteArray>, path: String): String? =
-        findEntry(entries, path)?.toString(Charsets.UTF_8)
+    internal fun findTextEntry(entries: Map<String, ByteArray>, path: String): String? =
+        findEntry(entries, path)?.let { decodeXmlBytes(it) }
 
-    private fun resolveZipTarget(baseDir: String, rawTarget: String): String {
+    internal fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        return when {
+            bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() ->
+                String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() ->
+                String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() ->
+                String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+            else -> String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
+        }
+    }
+
+    internal fun decodeXmlBytes(bytes: ByteArray): String = sanitizeXmlForPullParser(decodeTextBytes(bytes))
+
+    internal fun sanitizeXmlForPullParser(xml: String): String {
+        val clean = xml.removePrefix("\uFEFF").trimStart { it == '\uFEFF' || it.isWhitespace() || it.code < 0x20 }
+        val firstLt = clean.indexOf('<')
+        return if (firstLt > 0) clean.substring(firstLt) else clean
+    }
+
+    internal fun resolveZipTarget(baseDir: String, rawTarget: String): String {
         val target = rawTarget.replace('\\', '/').trim()
         val combined = if (target.startsWith("/")) {
             target.trimStart('/')
@@ -1453,11 +1537,12 @@ $slideOverrides
         return if (lastNonEmpty < 0) emptyList() else rows.subList(0, lastNonEmpty + 1)
     }
 
-    private fun extractXmlParagraphRuns(xml: String): List<String> {
+    internal fun extractXmlParagraphRuns(xml: String): List<String> {
+        val sanitized = sanitizeXmlForPullParser(xml)
         val result = mutableListOf<String>()
         runCatching {
             val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
-            parser.setInput(StringReader(xml))
+            parser.setInput(StringReader(sanitized))
             var skipDepth = 0
             var inP = false
             var inT = false
@@ -1467,7 +1552,7 @@ $slideOverrides
                     XmlPullParser.START_TAG -> {
                         val tag = parser.name.substringAfter(':')
                         if (skipDepth > 0) skipDepth++
-                        else if (tag == "Fallback" || tag == "instrText" || tag == "del") skipDepth = 1
+                        else if (tag == "instrText" || tag == "del" || tag == "delText") skipDepth = 1
                         else if (tag == "p") { inP = true; buf.clear() }
                         else if (tag == "t") inT = true
                         else if (tag == "br" && inP) buf.append('\n')
@@ -1495,10 +1580,103 @@ $slideOverrides
                 parser.next()
             }
         }
-        return result
+        return if (result.isNotEmpty()) result else extractXmlTextRegexFallback(sanitized)
     }
 
-    private fun isImagePath(path: String): Boolean {
+    internal fun extractXmlTextRegexFallback(xml: String): List<String> {
+        if (xml.isBlank()) return emptyList()
+        val pRegex = Regex("""<(?:\w+:)?p\b[^>]*>([\s\S]*?)</(?:\w+:)?p>""", RegexOption.IGNORE_CASE)
+        val tRegex = Regex("""<(?:\w+:)?t\b[^>]*>([\s\S]*?)</(?:\w+:)?t>""", RegexOption.IGNORE_CASE)
+        val paragraphs = mutableListOf<String>()
+        pRegex.findAll(xml).forEach { pm ->
+            val pInner = pm.groupValues[1]
+            val tRuns = tRegex.findAll(pInner).map { decodeXmlEntities(it.groupValues[1]) }.joinToString("")
+            val cleaned = tRuns.trim()
+            if (cleaned.isNotEmpty()) paragraphs.add(cleaned)
+        }
+        if (paragraphs.isNotEmpty()) return paragraphs
+        return tRegex.findAll(xml)
+            .map { decodeXmlEntities(it.groupValues[1]).trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+    }
+
+    private fun decodeXmlEntities(raw: String): String {
+        if ('&' !in raw) return raw
+        return raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+            .replace(Regex("&#x([0-9a-fA-F]+);")) {
+                it.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: it.value
+            }
+            .replace(Regex("&#(\\d+);")) {
+                it.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: it.value
+            }
+    }
+
+    private fun extractAfChunkBlocks(entries: Map<String, ByteArray>): List<RichBlock> {
+        val out = mutableListOf<RichBlock>()
+        entries.entries
+            .filter { (k, _) ->
+                val l = k.lowercase()
+                l.contains("afchunk") || (l.startsWith("word/") && (l.endsWith(".htm") || l.endsWith(".html") || l.endsWith(".mht") || l.endsWith(".rtf")))
+            }
+            .sortedBy { it.key }
+            .forEach { (k, bytes) ->
+                out.addAll(parseAltChunkBytes(k, bytes))
+            }
+        return out
+    }
+
+    private fun parseAltChunkBytes(path: String, bytes: ByteArray): List<RichBlock> {
+        val text = decodeTextBytes(bytes)
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".rtf") || text.trimStart().startsWith("{\\rtf") -> readRtf(text)
+            lower.endsWith(".htm") || lower.endsWith(".html") || lower.endsWith(".mht") ||
+                "<html" in text.take(1500).lowercase() || "<p" in text.take(1500).lowercase() -> parseHtmlToRichBlocks(text)
+            else -> text.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }.map { RichBlock(text = it) }
+        }
+    }
+
+    internal fun parseHtmlToRichBlocks(rawHtml: String): List<RichBlock> {
+        val withoutStyles = rawHtml
+            .replace(Regex("""<style\b[^>]*>[\s\S]*?</style>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<script\b[^>]*>[\s\S]*?</script>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<head\b[^>]*>[\s\S]*?</head>""", RegexOption.IGNORE_CASE), "")
+        val blocks = mutableListOf<RichBlock>()
+        val blockRegex = Regex("""<(h[1-6]|p|li|div|blockquote)\b[^>]*>([\s\S]*?)</\1>""", RegexOption.IGNORE_CASE)
+        val tagRegex = Regex("""<[^>]+>""")
+        blockRegex.findAll(withoutStyles).forEach { m ->
+            val tag = m.groupValues[1].lowercase()
+            val txt = decodeXmlEntities(
+                tagRegex.replace(m.groupValues[2].replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n"), " ")
+            ).replace(Regex("[ \\t]+"), " ").trim()
+            if (txt.isNotEmpty()) {
+                val kind = when (tag) {
+                    "h1" -> BlockKind.H1
+                    "h2" -> BlockKind.H2
+                    "h3", "h4", "h5", "h6" -> BlockKind.H3
+                    "li" -> BlockKind.BULLET
+                    "blockquote" -> BlockKind.QUOTE
+                    else -> BlockKind.PARAGRAPH
+                }
+                blocks.add(RichBlock(kind = kind, text = txt))
+            }
+        }
+        if (blocks.isNotEmpty()) return blocks
+        val fallback = decodeXmlEntities(
+            tagRegex.replace(withoutStyles.replace(Regex("""<(br|p|div|tr|li)\b[^>]*>""", RegexOption.IGNORE_CASE), "\n"), " ")
+        )
+        return fallback.lines().map { it.trim() }.filter { it.isNotEmpty() }.map { RichBlock(text = it) }
+            .ifEmpty { listOf(RichBlock(text = "")) }
+    }
+
+    internal fun isImagePath(path: String): Boolean {
         val l = path.lowercase()
         return l.endsWith(".png") || l.endsWith(".jpg") || l.endsWith(".jpeg") ||
             l.endsWith(".webp") || l.endsWith(".gif") || l.endsWith(".bmp")
@@ -1507,12 +1685,22 @@ $slideOverrides
     private fun parseRelationships(xml: String?): Map<String, String> =
         parseRelationshipsFull(xml).filter { !it.isExternal }.associate { it.id to it.target }
 
+    internal data class PptZipRel(
+        val id: String,
+        val type: String,
+        val target: String,
+        val isExternal: Boolean
+    )
+
+    internal fun parseRelationshipsForPpt(xml: String?): List<PptZipRel> =
+        parseRelationshipsFull(xml).map { PptZipRel(it.id, it.type, it.target, it.isExternal) }
+
     private fun parseRelationshipsFull(xml: String?): List<ZipRel> {
         if (xml.isNullOrBlank()) return emptyList()
         val list = mutableListOf<ZipRel>()
         runCatching {
             val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
-            parser.setInput(StringReader(xml))
+            parser.setInput(StringReader(sanitizeXmlForPullParser(xml)))
             while (parser.eventType != XmlPullParser.END_DOCUMENT) {
                 if (parser.eventType == XmlPullParser.START_TAG && parser.name.substringAfter(':') == "Relationship") {
                     val id = attr(parser, "Id")
@@ -1713,200 +1901,7 @@ $slideOverrides
 </styleSheet>"""
     }
 
-    private data class ParsedSlideData(
-        val title: String,
-        val bodyChunks: List<String>,
-        val imageRelIds: List<String>,
-        val suggestedTheme: SlideThemePreset
-    )
 
-    private fun parsePresentationSlideRelIds(xml: String?): List<String> {
-        if (xml.isNullOrBlank()) return emptyList()
-        val ids = mutableListOf<String>()
-        runCatching {
-            val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
-            parser.setInput(StringReader(xml))
-            while (parser.eventType != XmlPullParser.END_DOCUMENT) {
-                if (parser.eventType == XmlPullParser.START_TAG && parser.name.substringAfter(':') == "sldId") {
-                    val rId = attr(parser, "id")
-                    // p:sldId has both numeric id="256" and r:id="rId2" -> specifically check r:id attribute
-                    val relId = parser.getAttributeValue(null, "r:id")?.takeIf { it.isNotBlank() }
-                        ?: (0 until parser.attributeCount)
-                            .firstOrNull { parser.getAttributeName(it).contains(":id") }
-                            ?.let { parser.getAttributeValue(it) }
-                        ?: rId.takeIf { it.startsWith("rId", true) }
-                    if (!relId.isNullOrBlank()) ids.add(relId)
-                }
-                parser.next()
-            }
-        }
-        return ids
-    }
-
-    private fun parsePptxSlideXml(xml: String): ParsedSlideData {
-        var titleCandidate = ""
-        val bodyChunks = mutableListOf<String>()
-        val imageRelIds = mutableListOf<String>()
-        var suggestedTheme = SlideThemePreset.WARM_PAPER
-
-        runCatching {
-            val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
-            parser.setInput(StringReader(xml))
-
-            var skipDepth = 0
-            var inBg = false
-            var spDepth = 0
-            var spPhType = ""
-            val spParagraphs = mutableListOf<String>()
-            var inPara = false
-            var inT = false
-            val pBuf = StringBuilder()
-
-            var inTable = false
-            val tableRows = mutableListOf<MutableList<String>>()
-            var currentRow: MutableList<String>? = null
-            var inTc = false
-            val tcBuf = StringBuilder()
-
-            while (parser.eventType != XmlPullParser.END_DOCUMENT) {
-                when (parser.eventType) {
-                    XmlPullParser.START_TAG -> {
-                        val tag = parser.name.substringAfter(':')
-                        if (skipDepth > 0) {
-                            skipDepth++
-                        } else if (tag == "Fallback") {
-                            skipDepth = 1
-                        } else {
-                            when (tag) {
-                                "bg" -> inBg = true
-                                "srgbClr" -> if (inBg) {
-                                    val hex = attr(parser, "val")
-                                    if (hex.length == 6) {
-                                        val r = hex.substring(0, 2).toIntOrNull(16) ?: 255
-                                        val g = hex.substring(2, 4).toIntOrNull(16) ?: 255
-                                        val b = hex.substring(4, 6).toIntOrNull(16) ?: 255
-                                        val lum = 0.299 * r + 0.587 * g + 0.114 * b
-                                        if (lum < 115) {
-                                            suggestedTheme = when {
-                                                b > r + 20 && b > g -> SlideThemePreset.ROYAL_NAVY
-                                                g > r + 15 && g >= b -> SlideThemePreset.FOREST
-                                                r > b + 25 -> SlideThemePreset.TERRACOTTA
-                                                else -> SlideThemePreset.INK_SLATE
-                                            }
-                                        }
-                                    }
-                                }
-                                "sp" -> {
-                                    spDepth++
-                                    if (spDepth == 1) {
-                                        spPhType = ""
-                                        spParagraphs.clear()
-                                    }
-                                }
-                                "ph" -> if (spDepth == 1) {
-                                    spPhType = attr(parser, "type").lowercase()
-                                }
-                                "tbl" -> {
-                                    inTable = true
-                                    tableRows.clear()
-                                }
-                                "tr" -> if (inTable) currentRow = mutableListOf()
-                                "tc" -> if (inTable) { inTc = true; tcBuf.clear() }
-                                "p" -> {
-                                    inPara = true
-                                    pBuf.clear()
-                                }
-                                "t" -> inT = true
-                                "br" -> if (inPara) pBuf.append('\n')
-                                "tab" -> if (inPara) pBuf.append("    ")
-                                "blip" -> {
-                                    val rId = attr(parser, "embed").ifBlank { attr(parser, "link") }
-                                    if (rId.isNotBlank()) imageRelIds.add(rId)
-                                }
-                            }
-                        }
-                    }
-                    XmlPullParser.TEXT -> {
-                        if (skipDepth == 0 && inT && inPara) {
-                            pBuf.append(parser.text.orEmpty())
-                        }
-                    }
-                    XmlPullParser.END_TAG -> {
-                        val tag = parser.name.substringAfter(':')
-                        if (skipDepth > 0) {
-                            skipDepth--
-                        } else {
-                            when (tag) {
-                                "bg" -> inBg = false
-                                "t" -> inT = false
-                                "p" -> if (inPara) {
-                                    inPara = false
-                                    val text = pBuf.toString().trim()
-                                    if (text.isNotEmpty()) {
-                                        if (inTc) {
-                                            if (tcBuf.isNotEmpty()) tcBuf.append(" ")
-                                            tcBuf.append(text)
-                                        } else if (spDepth >= 1) {
-                                            spParagraphs.add(text)
-                                        }
-                                    }
-                                }
-                                "tc" -> if (inTc) {
-                                    inTc = false
-                                    currentRow?.add(tcBuf.toString().trim())
-                                }
-                                "tr" -> if (inTable && currentRow != null) {
-                                    if (currentRow!!.any { it.isNotEmpty() }) {
-                                        tableRows.add(currentRow!!)
-                                    }
-                                    currentRow = null
-                                }
-                                "tbl" -> if (inTable) {
-                                    inTable = false
-                                    if (tableRows.isNotEmpty()) {
-                                        bodyChunks.add(tableRows.joinToString("\n") { it.joinToString(" | ") })
-                                    }
-                                }
-                                "sp" -> if (spDepth > 0) {
-                                    if (spDepth == 1 && spParagraphs.isNotEmpty()) {
-                                        val isChrome = spPhType in setOf("sldnum", "ftr", "dt", "hdr")
-                                        val isTitlePh = spPhType == "title" || spPhType == "ctrtitle"
-                                        val shapeText = spParagraphs.joinToString("\n")
-                                        when {
-                                            isChrome -> Unit
-                                            isTitlePh && titleCandidate.isBlank() -> titleCandidate = shapeText
-                                            else -> bodyChunks.add(shapeText)
-                                        }
-                                    }
-                                    spDepth--
-                                }
-                            }
-                        }
-                    }
-                }
-                parser.next()
-            }
-        }
-
-        if (titleCandidate.isBlank() && bodyChunks.isNotEmpty()) {
-            val first = bodyChunks.removeAt(0)
-            val lines = first.lines().filter { it.isNotBlank() }
-            titleCandidate = lines.firstOrNull().orEmpty()
-            if (lines.size > 1) {
-                bodyChunks.add(0, lines.drop(1).joinToString("\n"))
-            }
-        }
-        if (titleCandidate.isBlank() && bodyChunks.isEmpty()) {
-            val fallback = extractPptxParagraphs(xml)
-            if (fallback.isNotEmpty()) {
-                titleCandidate = fallback.first()
-                if (fallback.size > 1) bodyChunks.add(fallback.drop(1).joinToString("\n"))
-            }
-        }
-        return ParsedSlideData(titleCandidate, bodyChunks, imageRelIds, suggestedTheme)
-    }
-
-    private fun extractPptxParagraphs(xml: String): List<String> = extractXmlParagraphRuns(xml)
 
     private fun parseSharedStrings(xml: String?): List<String> {
         if (xml.isNullOrBlank()) return emptyList()
@@ -2132,19 +2127,46 @@ $slideOverrides
         return sb.toString().trim()
     }
 
+    internal fun unzipFileEntries(file: File): Map<String, ByteArray> {
+        val map = LinkedHashMap<String, ByteArray>()
+        val zipOk = runCatching {
+            java.util.zip.ZipFile(file).use { zf ->
+                val en = zf.entries()
+                while (en.hasMoreElements()) {
+                    val entry = en.nextElement()
+                    if (!entry.isDirectory) {
+                        val norm = entry.name.replace('\\', '/').trimStart('/')
+                        runCatching {
+                            zf.getInputStream(entry).use { ins ->
+                                map[norm] = ins.readBytes()
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }.getOrDefault(false)
+        if (zipOk && map.isNotEmpty()) return map
+        return runCatching { file.inputStream().use { unzipEntries(it) } }.getOrDefault(emptyMap())
+    }
+
     internal fun unzipEntries(input: InputStream): Map<String, ByteArray> {
         val map = LinkedHashMap<String, ByteArray>()
-        ZipInputStream(input).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                if (!entry.isDirectory) {
-                    val norm = entry.name.replace('\\', '/').trimStart('/')
-                    val baos = ByteArrayOutputStream()
-                    zis.copyTo(baos)
-                    map[norm] = baos.toByteArray()
+        runCatching {
+            ZipInputStream(input).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        val norm = entry.name.replace('\\', '/').trimStart('/')
+                        runCatching {
+                            val baos = ByteArrayOutputStream()
+                            zis.copyTo(baos)
+                            map[norm] = baos.toByteArray()
+                        }
+                    }
+                    runCatching { zis.closeEntry() }
+                    entry = runCatching { zis.nextEntry }.getOrNull()
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
         }
         return map

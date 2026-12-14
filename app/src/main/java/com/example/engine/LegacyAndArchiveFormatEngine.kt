@@ -191,10 +191,29 @@ object LegacyAndArchiveFormatEngine {
             return file.inputStream().use { OfficeDocumentEngine.readDocx(it) }
         }
         val bytes = runCatching { file.readBytes() }.getOrElse { return listOf(RichBlock(text = "")) }
-        // Handle RTF or plain text renamed to .doc
-        val headAscii = String(bytes.copyOfRange(0, min(bytes.size, 32)), Charsets.ISO_8859_1)
-        if (headAscii.startsWith("{\\rtf")) {
-            return OfficeDocumentEngine.readRtf(String(bytes, Charsets.UTF_8))
+        val headText = OfficeDocumentEngine.decodeTextBytes(bytes.copyOfRange(0, min(bytes.size, 2048)))
+        val headSample = headText.trimStart().lowercase()
+        if (headSample.startsWith("{\\rtf")) {
+            return OfficeDocumentEngine.readRtf(OfficeDocumentEngine.decodeTextBytes(bytes))
+        }
+        if ("<w:worddocument" in headSample || "progid=\"word.document\"" in headSample) {
+            val full = OfficeDocumentEngine.decodeTextBytes(bytes)
+            val paras = OfficeDocumentEngine.extractXmlParagraphRuns(full)
+                .ifEmpty { OfficeDocumentEngine.extractXmlTextRegexFallback(full) }
+            if (paras.isNotEmpty()) return paras.map { RichBlock(text = it) }
+        }
+        if ("<html" in headSample || "<!doctype html" in headSample || "<body" in headSample ||
+            "mime-version:" in headSample || "content-type: text/html" in headSample
+        ) {
+            return OfficeDocumentEngine.parseHtmlToRichBlocks(OfficeDocumentEngine.decodeTextBytes(bytes))
+        }
+
+        val isBinaryOle2 = isOle2Binary(file)
+        if (!isBinaryOle2 && bytes.take(min(bytes.size, 1024)).none { it == 0.toByte() }) {
+            val decoded = OfficeDocumentEngine.decodeTextBytes(bytes)
+            val textLines = decoded.replace("\r\n", "\n").replace('\r', '\n')
+                .split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
+            if (textLines.isNotEmpty()) return textLines.map { RichBlock(text = it) }
         }
 
         val extractedText = runCatching {
@@ -968,26 +987,54 @@ object LegacyAndArchiveFormatEngine {
         name.lowercase().replace(Regex("\\d+")) { it.value.padStart(6, '0') }
 
     private fun extractReadableRunsFromBinary(bytes: ByteArray): String {
-        val sb = StringBuilder()
-        // Scan UTF-16LE runs first (Word 97-2003 Cyrillic/Unicode text)
-        val utf16Run = StringBuilder()
-        var i = 0
-        while (i + 1 < bytes.size) {
-            val ch = ((bytes[i + 1].toInt() and 0xFF) shl 8) or (bytes[i].toInt() and 0xFF)
-            val isGood = ch == 0x0D || ch == 0x0A || ch == 0x09 ||
-                (ch in 0x20..0x7E) || (ch in 0x0400..0x04FF) || (ch in 0x2010..0x2026)
-            if (isGood) {
-                utf16Run.append(if (ch == 0x0D) '\n' else ch.toChar())
-            } else {
-                if (utf16Run.length >= 12) {
-                    val s = utf16Run.toString().trim()
-                    if (s.any { it.isLetter() }) sb.append(s).append("\n\n")
+        fun scanUtf16AtOffset(startOffset: Int): String {
+            val out = StringBuilder()
+            val run = StringBuilder()
+            var i = startOffset
+            while (i + 1 < bytes.size) {
+                val ch = ((bytes[i + 1].toInt() and 0xFF) shl 8) or (bytes[i].toInt() and 0xFF)
+                val isGood = ch == 0x0D || ch == 0x0A || ch == 0x09 ||
+                    (ch in 0x20..0x7E) || (ch in 0x0400..0x04FF) || (ch in 0x2010..0x2026)
+                if (isGood) {
+                    run.append(if (ch == 0x0D) '\n' else ch.toChar())
+                } else {
+                    if (run.length >= 8) {
+                        val s = run.toString().trim()
+                        if (s.any { it.isLetter() }) out.append(s).append("\n\n")
+                    }
+                    run.clear()
                 }
-                utf16Run.clear()
+                i += 2
             }
-            i += 2
+            if (run.length >= 8) {
+                val s = run.toString().trim()
+                if (s.any { it.isLetter() }) out.append(s)
+            }
+            return out.toString()
         }
-        if (utf16Run.length >= 12) sb.append(utf16Run.toString().trim())
-        return sb.toString()
+
+        val evenUtf16 = scanUtf16AtOffset(0)
+        val oddUtf16 = scanUtf16AtOffset(1)
+        val bestUtf16 = if (oddUtf16.length > evenUtf16.length) oddUtf16 else evenUtf16
+        if (bestUtf16.length >= 16) return bestUtf16
+
+        // Fallback: scan single-byte CP1251/ASCII runs
+        val cpRun = StringBuilder()
+        val cpOut = StringBuilder()
+        for (b in bytes) {
+            val u = b.toInt() and 0xFF
+            val ok = u == 0x0D || u == 0x0A || u == 0x09 || u in 0x20..0x7E || u >= 0xC0 || u == 0xA8 || u == 0xB8 || u == 0xAA || u == 0xBA || u == 0xAF || u == 0xBF || u == 0xB2 || u == 0xB3 || u == 0xA5 || u == 0xB4
+            if (ok) {
+                cpRun.append(if (u == 0x0D) '\n' else String(byteArrayOf(b), CP1251))
+            } else {
+                if (cpRun.length >= 10) {
+                    val s = cpRun.toString().trim()
+                    if (s.count { it.isLetter() } >= 4) cpOut.append(s).append("\n\n")
+                }
+                cpRun.clear()
+            }
+        }
+        if (cpRun.length >= 10) cpOut.append(cpRun.toString().trim())
+        return if (cpOut.length > bestUtf16.length) cpOut.toString() else bestUtf16
     }
 }

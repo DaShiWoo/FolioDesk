@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +35,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -49,6 +52,7 @@ import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -56,6 +60,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FontDownload
 import androidx.compose.material.icons.filled.FormatAlignCenter
 import androidx.compose.material.icons.filled.FormatAlignJustify
@@ -63,13 +68,13 @@ import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.FormatItalic
 import androidx.compose.material.icons.filled.FormatStrikethrough
 import androidx.compose.material.icons.filled.FormatUnderlined
-import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -108,6 +113,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -131,6 +137,8 @@ import com.example.engine.SlideDeckData
 import com.example.engine.SlideItem
 import com.example.engine.SlideLayout
 import com.example.engine.SlideThemePreset
+import com.example.engine.SlideVisualElement
+import com.example.engine.SlideVisualKind
 import com.example.ui.components.DocAiModalSheet
 import com.example.ui.components.HighlightDot
 import com.example.ui.components.OfficeModeTogglePill
@@ -1169,6 +1177,8 @@ private fun slidePaletteFor(preset: SlideThemePreset): SlidePalette = when (pres
     SlideThemePreset.ROYAL_NAVY -> SlidePalette(Color(0xFF162238), Color(0xFF7FB3E6), Color(0xFFF2F6FC), Color(0xFFA6B8D0))
 }
 
+private enum class SlideDeckViewMode { SLIDE, SCROLL_FEED, EDIT }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SlideDeckEditorScreen(
@@ -1188,11 +1198,13 @@ fun SlideDeckEditorScreen(
     val slides = remember(doc.id) { mutableStateListOf<SlideItem>() }
     var isLoading by remember(doc.id) { mutableStateOf(true) }
     var activeIdx by remember(doc.id) { mutableIntStateOf(0) }
+    var viewMode by remember(doc.id) { mutableStateOf(SlideDeckViewMode.SCROLL_FEED) }
     var showAiSheet by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
     var presentationMode by remember { mutableStateOf(false) }
     var showPresenterNotes by remember { mutableStateOf(false) }
     var elapsedSec by remember { mutableIntStateOf(0) }
+    val feedListState = rememberLazyListState()
 
     val slidePhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -1215,8 +1227,20 @@ fun SlideDeckEditorScreen(
     LaunchedEffect(doc.id) {
         isLoading = true
         slides.clear()
-        slides.addAll(viewModel.repository.loadSlideDeck(doc).slides)
+        val loaded = viewModel.repository.loadSlideDeck(doc).slides
+        slides.addAll(loaded)
         activeIdx = 0
+        val hasVisualContent = loaded.any {
+            it.elements.isNotEmpty() || it.backgroundImagePath.isNotBlank() ||
+                it.extraImagePaths.isNotEmpty() || it.tables.isNotEmpty() ||
+                it.backgroundColorHex.isNotBlank() || it.imagePath.isNotBlank()
+        }
+        viewMode = when {
+            hasVisualContent && loaded.size > 1 -> SlideDeckViewMode.SCROLL_FEED
+            hasVisualContent -> SlideDeckViewMode.SLIDE
+            loaded.size > 1 -> SlideDeckViewMode.SCROLL_FEED
+            else -> SlideDeckViewMode.EDIT
+        }
         isLoading = false
     }
 
@@ -1245,91 +1269,117 @@ fun SlideDeckEditorScreen(
 
     // ===== FULL-SCREEN SLIDESHOW PRESENTATION MODE =====
     if (presentationMode && current != null) {
+        val hasRichCanvas = current.elements.isNotEmpty() ||
+            current.backgroundImagePath.isNotBlank() ||
+            current.backgroundColorHex.isNotBlank() ||
+            current.tables.isNotEmpty() ||
+            current.extraImagePaths.isNotEmpty()
         val pal = slidePaletteFor(current.themePreset)
+        val stageBg = if (hasRichCanvas) Color(0xFF111316) else pal.bg
+        val stageText = if (hasRichCanvas) Color(0xFFF3F5F7) else pal.text
+        val stageMuted = if (hasRichCanvas) Color(0xFFB5BCC4) else pal.muted
         val mins = elapsedSec / 60
         val secs = elapsedSec % 60
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(pal.bg)
-                .padding(20.dp)
+                .background(stageBg)
+                .padding(16.dp)
         ) {
-            // Slide body rendered cleanly in presentation layout
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = 52.dp, bottom = 72.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = if (current.layout in setOf(SlideLayout.TITLE_ONLY, SlideLayout.BIG_STAT, SlideLayout.QUOTE_HERO)) Alignment.CenterHorizontally else Alignment.Start
-            ) {
-                Text(
-                    text = current.title,
-                    fontFamily = prefs.readerFont.fontFamily,
-                    fontSize = if (current.layout == SlideLayout.TITLE_ONLY) 34.sp else 26.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = pal.accent,
-                    textAlign = if (current.layout in setOf(SlideLayout.TITLE_ONLY, SlideLayout.BIG_STAT, SlideLayout.QUOTE_HERO)) TextAlign.Center else TextAlign.Start
-                )
-                Spacer(Modifier.height(16.dp))
-                when (current.layout) {
-                    SlideLayout.BIG_STAT -> {
-                        Text(
-                            text = current.statValue.ifBlank { "94%" },
-                            fontFamily = prefs.codeFont.fontFamily,
-                            fontSize = 54.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = pal.text
-                        )
-                        if (current.statLabel.isNotBlank()) {
-                            Text(current.statLabel, fontSize = 18.sp, color = pal.muted, textAlign = TextAlign.Center)
-                        }
-                        if (current.body.isNotBlank()) {
-                            Spacer(Modifier.height(12.dp))
-                            Text(current.body, fontSize = 17.sp, color = pal.text, textAlign = TextAlign.Center)
-                        }
-                    }
-                    SlideLayout.TWO_COLUMN -> {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                            Text(current.body, fontSize = 17.sp, lineHeight = 26.sp, color = pal.text, modifier = Modifier.weight(1f))
-                            Text(current.rightColumnBody, fontSize = 17.sp, lineHeight = 26.sp, color = pal.text, modifier = Modifier.weight(1f))
-                        }
-                    }
-                    SlideLayout.QUOTE_HERO -> {
-                        Text(
-                            text = "«${current.body}»",
-                            fontFamily = prefs.readerFont.fontFamily,
-                            fontStyle = FontStyle.Italic,
-                            fontSize = 24.sp,
-                            lineHeight = 34.sp,
-                            color = pal.text,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                    else -> {
-                        Text(
-                            text = current.body,
-                            fontFamily = prefs.readerFont.fontFamily,
-                            fontSize = 19.sp,
-                            lineHeight = 29.sp,
-                            color = pal.text,
-                            textAlign = if (current.layout == SlideLayout.TITLE_ONLY) TextAlign.Center else TextAlign.Start
-                        )
-                    }
+            if (hasRichCanvas) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = 56.dp, bottom = 72.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    VisualSlideCanvas(
+                        slide = current,
+                        slideIndex = activeIdx,
+                        totalSlides = slides.size,
+                        prefs = prefs,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 960.dp)
+                    )
                 }
-                if (current.imagePath.isNotBlank()) {
-                    val slideBmp = rememberDecodedLocalBitmap(current.imagePath, maxDimPx = 1400)
-                    if (slideBmp != null) {
-                        Spacer(Modifier.height(14.dp))
-                        Image(
-                            bitmap = slideBmp.asImageBitmap(),
-                            contentDescription = current.title,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(220.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                        )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = 52.dp, bottom = 72.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = if (current.layout in setOf(SlideLayout.TITLE_ONLY, SlideLayout.BIG_STAT, SlideLayout.QUOTE_HERO)) Alignment.CenterHorizontally else Alignment.Start
+                ) {
+                    Text(
+                        text = current.title,
+                        fontFamily = prefs.readerFont.fontFamily,
+                        fontSize = if (current.layout == SlideLayout.TITLE_ONLY) 34.sp else 26.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = pal.accent,
+                        textAlign = if (current.layout in setOf(SlideLayout.TITLE_ONLY, SlideLayout.BIG_STAT, SlideLayout.QUOTE_HERO)) TextAlign.Center else TextAlign.Start
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    when (current.layout) {
+                        SlideLayout.BIG_STAT -> {
+                            Text(
+                                text = current.statValue.ifBlank { "94%" },
+                                fontFamily = prefs.codeFont.fontFamily,
+                                fontSize = 54.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = pal.text
+                            )
+                            if (current.statLabel.isNotBlank()) {
+                                Text(current.statLabel, fontSize = 18.sp, color = pal.muted, textAlign = TextAlign.Center)
+                            }
+                            if (current.body.isNotBlank()) {
+                                Spacer(Modifier.height(12.dp))
+                                Text(current.body, fontSize = 17.sp, color = pal.text, textAlign = TextAlign.Center)
+                            }
+                        }
+                        SlideLayout.TWO_COLUMN -> {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                                Text(current.body, fontSize = 17.sp, lineHeight = 26.sp, color = pal.text, modifier = Modifier.weight(1f))
+                                Text(current.rightColumnBody, fontSize = 17.sp, lineHeight = 26.sp, color = pal.text, modifier = Modifier.weight(1f))
+                            }
+                        }
+                        SlideLayout.QUOTE_HERO -> {
+                            Text(
+                                text = "«${current.body}»",
+                                fontFamily = prefs.readerFont.fontFamily,
+                                fontStyle = FontStyle.Italic,
+                                fontSize = 24.sp,
+                                lineHeight = 34.sp,
+                                color = pal.text,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = current.body,
+                                fontFamily = prefs.readerFont.fontFamily,
+                                fontSize = 19.sp,
+                                lineHeight = 29.sp,
+                                color = pal.text,
+                                textAlign = if (current.layout == SlideLayout.TITLE_ONLY) TextAlign.Center else TextAlign.Start
+                            )
+                        }
+                    }
+                    if (current.imagePath.isNotBlank()) {
+                        val slideBmp = rememberDecodedLocalBitmap(current.imagePath, maxDimPx = 1400)
+                        if (slideBmp != null) {
+                            Spacer(Modifier.height(14.dp))
+                            Image(
+                                bitmap = slideBmp.asImageBitmap(),
+                                contentDescription = current.title,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(220.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                            )
+                        }
                     }
                 }
             }
@@ -1344,16 +1394,16 @@ fun SlideDeckEditorScreen(
                     text = "${activeIdx + 1} / ${slides.size}  •  %02d:%02d".format(mins, secs),
                     style = MaterialTheme.typography.labelLarge,
                     fontFamily = prefs.codeFont.fontFamily,
-                    color = pal.muted
+                    color = stageMuted
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (current.notes.isNotBlank()) {
                         OutlinedButton(onClick = { showPresenterNotes = !showPresenterNotes }) {
-                            Text(if (isUk) "Нотатки" else "Notes", color = pal.text)
+                            Text(if (isUk) "Нотатки" else "Notes", color = stageText)
                         }
                     }
                     IconButton(onClick = { presentationMode = false }) {
-                        Icon(Icons.Filled.Close, strings.cancel, tint = pal.text)
+                        Icon(Icons.Filled.Close, strings.cancel, tint = stageText)
                     }
                 }
             }
@@ -1361,7 +1411,7 @@ fun SlideDeckEditorScreen(
             if (showPresenterNotes && current.notes.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = Color.Black.copy(alpha = 0.72f),
+                    color = Color.Black.copy(alpha = 0.78f),
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp).fillMaxWidth()
                 ) {
                     Text(current.notes, color = Color.White, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
@@ -1375,8 +1425,8 @@ fun SlideDeckEditorScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedButton(enabled = activeIdx > 0, onClick = { activeIdx-- }) {
-                    Icon(Icons.AutoMirrored.Filled.NavigateBefore, null, tint = pal.text)
-                    Text(if (isUk) "Назад" else "Prev", color = pal.text)
+                    Icon(Icons.AutoMirrored.Filled.NavigateBefore, null, tint = stageText)
+                    Text(if (isUk) "Назад" else "Prev", color = stageText)
                 }
                 Button(enabled = activeIdx < slides.lastIndex, onClick = { activeIdx++ }) {
                     Text(if (isUk) "Далі" else "Next")
@@ -1389,38 +1439,104 @@ fun SlideDeckEditorScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                navigationIcon = {
-                    IconButton(onClick = { saveNow(); onBack() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, strings.cancel)
-                    }
-                },
-                title = { Text(doc.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                actions = {
-                    OfficeModeTogglePill(
-                        isProMode = isPro,
-                        isUk = isUk,
-                        onToggle = { viewModel.setOfficeProMode(!isPro) }
-                    )
-                    if (slides.isNotEmpty()) {
-                        IconButton(onClick = { presentationMode = true }, modifier = Modifier.testTag("slides_present_btn")) {
-                            Icon(Icons.Filled.PlayArrow, if (isUk) "Показ слайдів" else "Present", tint = MaterialTheme.colorScheme.primary)
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    navigationIcon = {
+                        IconButton(onClick = { saveNow(); onBack() }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, strings.cancel)
+                        }
+                    },
+                    title = { Text(doc.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    actions = {
+                        OfficeModeTogglePill(
+                            isProMode = isPro,
+                            isUk = isUk,
+                            onToggle = { viewModel.setOfficeProMode(!isPro) }
+                        )
+                        if (slides.isNotEmpty()) {
+                            IconButton(onClick = { presentationMode = true }, modifier = Modifier.testTag("slides_present_btn")) {
+                                Icon(Icons.Filled.PlayArrow, if (isUk) "Показ слайдів" else "Present", tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        IconButton(onClick = { saveNow() }) { Icon(Icons.Filled.Save, strings.save) }
+                        IconButton(onClick = { showAiSheet = true }) {
+                            Icon(Icons.Filled.AutoAwesome, strings.docAiTab, tint = MaterialTheme.colorScheme.primary)
+                        }
+                        Box {
+                            IconButton(onClick = { showExportMenu = true }) { Icon(Icons.Filled.Share, strings.export) }
+                            DropdownMenu(expanded = showExportMenu, onDismissRequest = { showExportMenu = false }) {
+                                DropdownMenuItem(text = { Text("PowerPoint (.pptx)") }, onClick = { showExportMenu = false; saveNow(); onExportRequest("pptx") })
+                                DropdownMenuItem(text = { Text(strings.exportPdf) }, onClick = { showExportMenu = false; saveNow(); onExportRequest("pdf") })
+                            }
                         }
                     }
-                    IconButton(onClick = { saveNow() }) { Icon(Icons.Filled.Save, strings.save) }
-                    IconButton(onClick = { showAiSheet = true }) {
-                        Icon(Icons.Filled.AutoAwesome, strings.docAiTab, tint = MaterialTheme.colorScheme.primary)
-                    }
-                    Box {
-                        IconButton(onClick = { showExportMenu = true }) { Icon(Icons.Filled.Share, strings.export) }
-                        DropdownMenu(expanded = showExportMenu, onDismissRequest = { showExportMenu = false }) {
-                            DropdownMenuItem(text = { Text("PowerPoint (.pptx)") }, onClick = { showExportMenu = false; saveNow(); onExportRequest("pptx") })
-                            DropdownMenuItem(text = { Text(strings.exportPdf) }, onClick = { showExportMenu = false; saveNow(); onExportRequest("pdf") })
+                )
+
+                // View Mode Switcher: Scroll Feed / Single Visual Slide / Text & Notes Editor
+                if (!isLoading) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        tonalElevation = 1.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            item {
+                                FilterChip(
+                                    selected = viewMode == SlideDeckViewMode.SCROLL_FEED,
+                                    onClick = { viewMode = SlideDeckViewMode.SCROLL_FEED },
+                                    label = {
+                                        Text(
+                                            if (isUk) "Стрічка (${slides.size})" else "Scroll (${slides.size})",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    },
+                                    leadingIcon = { Icon(Icons.Filled.ViewAgenda, null, Modifier.size(15.dp)) },
+                                    modifier = Modifier.testTag("slides_mode_feed")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = viewMode == SlideDeckViewMode.SLIDE,
+                                    onClick = { viewMode = SlideDeckViewMode.SLIDE },
+                                    label = {
+                                        Text(
+                                            if (isUk) "Слайд" else "Slide",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    },
+                                    leadingIcon = { Icon(Icons.Filled.PlayArrow, null, Modifier.size(15.dp)) },
+                                    modifier = Modifier.testTag("slides_mode_slide")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = viewMode == SlideDeckViewMode.EDIT,
+                                    onClick = { viewMode = SlideDeckViewMode.EDIT },
+                                    label = {
+                                        Text(
+                                            if (isUk) "Редактор" else "Edit",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    },
+                                    leadingIcon = { Icon(Icons.Filled.Edit, null, Modifier.size(15.dp)) },
+                                    modifier = Modifier.testTag("slides_mode_edit")
+                                )
+                            }
                         }
                     }
                 }
-            )
+            }
         }
     ) { innerPadding ->
         if (isLoading) {
@@ -1442,6 +1558,112 @@ fun SlideDeckEditorScreen(
                     )
                 }
             }
+        } else if (viewMode == SlideDeckViewMode.SCROLL_FEED) {
+            // ===== CONTINUOUS VERTICAL SCROLL FEED OF ALL VISUAL SLIDES =====
+            LazyColumn(
+                state = feedListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .testTag("slides_feed_list"),
+                contentPadding = PaddingValues(viewport.screenPadding),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                itemsIndexed(slides, key = { i, s -> "${s.id}_$i" }) { idx, slide ->
+                    val isSel = idx == activeIdx
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 820.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = (if (isUk) "Слайд ${idx + 1} / ${slides.size}" else "Slide ${idx + 1} / ${slides.size}") +
+                                    if (slide.title.isNotBlank()) " • ${slide.title}" else "",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        activeIdx = idx
+                                        presentationMode = true
+                                    }
+                                ) {
+                                    Text(if (isUk) "Показ" else "Present", style = MaterialTheme.typography.labelSmall)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        activeIdx = idx
+                                        viewMode = SlideDeckViewMode.EDIT
+                                    }
+                                ) {
+                                    Text(if (isUk) "Редаг." else "Edit", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+
+                        VisualSlideCanvas(
+                            slide = slide,
+                            slideIndex = idx,
+                            totalSlides = slides.size,
+                            prefs = prefs,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    activeIdx = idx
+                                    viewMode = SlideDeckViewMode.SLIDE
+                                }
+                                .testTag("visual_slide_card_$idx")
+                        )
+
+                        if (slide.notes.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "${if (isUk) "Нотатки:" else "Notes:"} ${slide.notes}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    OutlinedButton(
+                        onClick = {
+                            slides.add(
+                                SlideItem(
+                                    title = if (isUk) "Слайд ${slides.size + 1}" else "Slide ${slides.size + 1}",
+                                    body = "• ",
+                                    themePreset = current?.themePreset ?: SlideThemePreset.WARM_PAPER
+                                )
+                            )
+                            activeIdx = slides.lastIndex
+                            viewMode = SlideDeckViewMode.EDIT
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("slide_add_btn_feed")
+                    ) {
+                        Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.addSlide)
+                    }
+                }
+            }
         } else Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1459,9 +1681,11 @@ fun SlideDeckEditorScreen(
                 itemsIndexed(slides) { idx, s ->
                     val isSel = idx == activeIdx
                     val thumbPal = slidePaletteFor(s.themePreset)
+                    val thumbBg = parseColorHex(s.backgroundColorHex) ?: thumbPal.bg
+                    val thumbText = if (thumbBg.luminance() < 0.42f) Color(0xFFF3F5F7) else thumbPal.text
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = thumbPal.bg,
+                        color = thumbBg,
                         border = BorderStroke(
                             width = if (isSel) 2.5.dp else 1.dp,
                             color = if (isSel) MaterialTheme.colorScheme.primary else thumbPal.accent.copy(alpha = 0.45f)
@@ -1494,7 +1718,7 @@ fun SlideDeckEditorScreen(
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                                     )
                                 }
-                                if (s.imagePath.isNotBlank()) {
+                                if (s.imagePath.isNotBlank() || s.extraImagePaths.isNotEmpty() || s.backgroundImagePath.isNotBlank()) {
                                     Icon(
                                         Icons.Filled.AddPhotoAlternate,
                                         contentDescription = null,
@@ -1507,14 +1731,14 @@ fun SlideDeckEditorScreen(
                                 text = s.title.ifBlank { if (isUk) "Слайд ${idx + 1}" else "Slide ${idx + 1}" },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = thumbPal.accent,
+                                color = thumbText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = s.body.replace("\n", " ").ifBlank { "…" },
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = thumbPal.muted,
+                                color = thumbText.copy(alpha = 0.72f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1563,195 +1787,264 @@ fun SlideDeckEditorScreen(
             if (current != null) {
                 val pal = slidePaletteFor(current.themePreset)
 
-                // PRO Layout & Theme Selector Strips
-                if (isPro) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(SlideLayout.entries) { lay ->
-                            FilterChip(
-                                selected = current.layout == lay,
-                                onClick = { slides[activeIdx] = current.copy(layout = lay) },
-                                label = { Text(if (isUk) lay.labelUk else lay.labelEn, style = MaterialTheme.typography.labelSmall) }
-                            )
-                        }
-                    }
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(SlideThemePreset.entries) { th ->
-                            FilterChip(
-                                selected = current.themePreset == th,
-                                onClick = { slides[activeIdx] = current.copy(themePreset = th) },
-                                label = { Text(if (isUk) th.labelUk else th.labelEn, style = MaterialTheme.typography.labelSmall) }
-                            )
-                        }
-                    }
-                }
+                if (viewMode == SlideDeckViewMode.SLIDE) {
+                    // ===== SINGLE VISUAL SLIDE VIEW =====
+                    VisualSlideCanvas(
+                        slide = current,
+                        slideIndex = activeIdx,
+                        totalSlides = slides.size,
+                        prefs = prefs,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 820.dp)
+                            .testTag("visual_slide_active")
+                    )
 
-                // Responsive Editorial Slide Canvas (adapts height to content so text never clips)
-                Card(
-                    shape = MaterialTheme.shapes.large,
-                    colors = CardDefaults.cardColors(containerColor = pal.bg),
-                    border = BorderStroke(1.5.dp, pal.accent.copy(alpha = 0.55f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 240.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        OutlinedButton(
+                            enabled = activeIdx > 0,
+                            onClick = { activeIdx-- }
                         ) {
-                            Text(
-                                text = "${activeIdx + 1} / ${slides.size}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = prefs.codeFont.fontFamily,
-                                color = pal.muted
-                            )
-                            Text(
-                                text = if (isUk) current.layout.labelUk else current.layout.labelEn,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = pal.muted
-                            )
+                            Icon(Icons.AutoMirrored.Filled.NavigateBefore, null, Modifier.size(18.dp))
+                            Text(if (isUk) "Попередній" else "Prev")
                         }
-
-                        BasicTextField(
-                            value = current.title,
-                            onValueChange = { slides[activeIdx] = current.copy(title = it) },
-                            textStyle = MaterialTheme.typography.headlineSmall.copy(
-                                fontFamily = prefs.readerFont.fontFamily,
-                                color = pal.accent,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            cursorBrush = SolidColor(pal.accent),
-                            decorationBox = { inner ->
-                                Box(Modifier.fillMaxWidth()) {
-                                    if (current.title.isEmpty()) {
-                                        Text(
-                                            text = if (isUk) "Заголовок слайда..." else "Slide title...",
-                                            style = MaterialTheme.typography.headlineSmall.copy(color = pal.muted.copy(alpha = 0.6f))
-                                        )
-                                    }
-                                    inner()
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                        Text(
+                            text = "${activeIdx + 1} / ${slides.size}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
                         )
+                        Button(
+                            enabled = activeIdx < slides.lastIndex,
+                            onClick = { activeIdx++ }
+                        ) {
+                            Text(if (isUk) "Наступний" else "Next")
+                            Icon(Icons.AutoMirrored.Filled.NavigateNext, null, Modifier.size(18.dp))
+                        }
+                    }
 
-                        if (isPro && current.layout == SlideLayout.BIG_STAT) {
+                    if (current.notes.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = strings.pdfTextNote,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = current.notes,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // ===== TEXT & LAYOUT EDITOR VIEW =====
+                    // PRO Layout & Theme Selector Strips
+                    if (isPro) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(SlideLayout.entries) { lay ->
+                                FilterChip(
+                                    selected = current.layout == lay,
+                                    onClick = { slides[activeIdx] = current.copy(layout = lay) },
+                                    label = { Text(if (isUk) lay.labelUk else lay.labelEn, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(SlideThemePreset.entries) { th ->
+                                FilterChip(
+                                    selected = current.themePreset == th,
+                                    onClick = { slides[activeIdx] = current.copy(themePreset = th, backgroundColorHex = "") },
+                                    label = { Text(if (isUk) th.labelUk else th.labelEn, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+
+                    // Responsive Editorial Slide Editor Card
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = pal.bg),
+                        border = BorderStroke(1.5.dp, pal.accent.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 240.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                BasicTextField(
-                                    value = current.statValue.ifEmpty { "94%" },
-                                    onValueChange = { slides[activeIdx] = current.copy(statValue = it) },
-                                    textStyle = TextStyle(
-                                        fontFamily = prefs.codeFont.fontFamily,
-                                        fontSize = 34.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = pal.text
-                                    ),
-                                    cursorBrush = SolidColor(pal.accent),
-                                    modifier = Modifier.width(120.dp)
+                                Text(
+                                    text = "${activeIdx + 1} / ${slides.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = prefs.codeFont.fontFamily,
+                                    color = pal.muted
                                 )
-                                BasicTextField(
-                                    value = current.statLabel.ifEmpty { if (isUk) "Ключовий показник" else "Key Metric" },
-                                    onValueChange = { slides[activeIdx] = current.copy(statLabel = it) },
-                                    textStyle = MaterialTheme.typography.titleMedium.copy(color = pal.muted),
-                                    cursorBrush = SolidColor(pal.accent),
-                                    modifier = Modifier.weight(1f)
+                                Text(
+                                    text = if (isUk) current.layout.labelUk else current.layout.labelEn,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = pal.muted
                                 )
                             }
-                        }
 
-                        if (isPro && current.layout == SlideLayout.TWO_COLUMN) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 130.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                BasicTextField(
-                                    value = current.body,
-                                    onValueChange = { slides[activeIdx] = current.copy(body = it) },
-                                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = prefs.readerFont.fontFamily, color = pal.text),
-                                    cursorBrush = SolidColor(pal.accent),
-                                    modifier = Modifier.weight(1f).heightIn(min = 120.dp)
-                                )
-                                Box(Modifier.width(1.dp).heightIn(min = 120.dp).background(pal.accent.copy(alpha = 0.25f)))
-                                BasicTextField(
-                                    value = current.rightColumnBody,
-                                    onValueChange = { slides[activeIdx] = current.copy(rightColumnBody = it) },
-                                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = prefs.readerFont.fontFamily, color = pal.text),
-                                    cursorBrush = SolidColor(pal.accent),
-                                    modifier = Modifier.weight(1f).heightIn(min = 120.dp)
-                                )
-                            }
-                        } else {
-                            val slideBmp = if (current.imagePath.isNotBlank()) {
-                                rememberDecodedLocalBitmap(current.imagePath, maxDimPx = 1100)
-                            } else null
-
-                            val bodyField: @Composable (Modifier) -> Unit = { mod ->
-                                BasicTextField(
-                                    value = current.body,
-                                    onValueChange = { slides[activeIdx] = current.copy(body = it) },
-                                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                        fontFamily = prefs.readerFont.fontFamily,
-                                        lineHeight = 24.sp,
-                                        fontStyle = if (isPro && current.layout == SlideLayout.QUOTE_HERO) FontStyle.Italic else FontStyle.Normal,
-                                        color = pal.text
-                                    ),
-                                    cursorBrush = SolidColor(pal.accent),
-                                    decorationBox = { inner ->
-                                        Box(Modifier.fillMaxWidth()) {
-                                            if (current.body.isEmpty()) {
-                                                Text(
-                                                    text = if (isUk) "Текст або пункти слайда..." else "Slide text or bullets...",
-                                                    style = MaterialTheme.typography.bodyLarge.copy(color = pal.muted.copy(alpha = 0.6f))
-                                                )
-                                            }
-                                            inner()
+                            BasicTextField(
+                                value = current.title,
+                                onValueChange = { slides[activeIdx] = current.copy(title = it) },
+                                textStyle = MaterialTheme.typography.headlineSmall.copy(
+                                    fontFamily = prefs.readerFont.fontFamily,
+                                    color = pal.accent,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                cursorBrush = SolidColor(pal.accent),
+                                decorationBox = { inner ->
+                                    Box(Modifier.fillMaxWidth()) {
+                                        if (current.title.isEmpty()) {
+                                            Text(
+                                                text = if (isUk) "Заголовок слайда..." else "Slide title...",
+                                                style = MaterialTheme.typography.headlineSmall.copy(color = pal.muted.copy(alpha = 0.6f))
+                                            )
                                         }
-                                    },
-                                    modifier = mod.heightIn(min = 100.dp)
-                                )
-                            }
+                                        inner()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
-                            if (slideBmp != null && viewport.sizeClass != ViewportClass.COMPACT) {
+                            if (isPro && current.layout == SlideLayout.BIG_STAT) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalAlignment = Alignment.Top
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    bodyField(Modifier.weight(1.1f))
-                                    Image(
-                                        bitmap = slideBmp.asImageBitmap(),
-                                        contentDescription = current.title,
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .weight(0.9f)
-                                            .heightIn(min = 140.dp, max = 240.dp)
-                                            .clip(RoundedCornerShape(10.dp))
+                                    BasicTextField(
+                                        value = current.statValue.ifEmpty { "94%" },
+                                        onValueChange = { slides[activeIdx] = current.copy(statValue = it) },
+                                        textStyle = TextStyle(
+                                            fontFamily = prefs.codeFont.fontFamily,
+                                            fontSize = 34.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = pal.text
+                                        ),
+                                        cursorBrush = SolidColor(pal.accent),
+                                        modifier = Modifier.width(120.dp)
+                                    )
+                                    BasicTextField(
+                                        value = current.statLabel.ifEmpty { if (isUk) "Ключовий показник" else "Key Metric" },
+                                        onValueChange = { slides[activeIdx] = current.copy(statLabel = it) },
+                                        textStyle = MaterialTheme.typography.titleMedium.copy(color = pal.muted),
+                                        cursorBrush = SolidColor(pal.accent),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+
+                            if (isPro && current.layout == SlideLayout.TWO_COLUMN) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 130.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    BasicTextField(
+                                        value = current.body,
+                                        onValueChange = { slides[activeIdx] = current.copy(body = it) },
+                                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = prefs.readerFont.fontFamily, color = pal.text),
+                                        cursorBrush = SolidColor(pal.accent),
+                                        modifier = Modifier.weight(1f).heightIn(min = 120.dp)
+                                    )
+                                    Box(Modifier.width(1.dp).heightIn(min = 120.dp).background(pal.accent.copy(alpha = 0.25f)))
+                                    BasicTextField(
+                                        value = current.rightColumnBody,
+                                        onValueChange = { slides[activeIdx] = current.copy(rightColumnBody = it) },
+                                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = prefs.readerFont.fontFamily, color = pal.text),
+                                        cursorBrush = SolidColor(pal.accent),
+                                        modifier = Modifier.weight(1f).heightIn(min = 120.dp)
                                     )
                                 }
                             } else {
-                                bodyField(Modifier.fillMaxWidth())
-                                if (slideBmp != null) {
-                                    Image(
-                                        bitmap = slideBmp.asImageBitmap(),
-                                        contentDescription = current.title,
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 140.dp, max = 240.dp)
-                                            .clip(RoundedCornerShape(10.dp))
+                                val slideBmp = if (current.imagePath.isNotBlank()) {
+                                    rememberDecodedLocalBitmap(current.imagePath, maxDimPx = 1100)
+                                } else null
+
+                                val bodyField: @Composable (Modifier) -> Unit = { mod ->
+                                    BasicTextField(
+                                        value = current.body,
+                                        onValueChange = { slides[activeIdx] = current.copy(body = it) },
+                                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                            fontFamily = prefs.readerFont.fontFamily,
+                                            lineHeight = 24.sp,
+                                            fontStyle = if (isPro && current.layout == SlideLayout.QUOTE_HERO) FontStyle.Italic else FontStyle.Normal,
+                                            color = pal.text
+                                        ),
+                                        cursorBrush = SolidColor(pal.accent),
+                                        decorationBox = { inner ->
+                                            Box(Modifier.fillMaxWidth()) {
+                                                if (current.body.isEmpty()) {
+                                                    Text(
+                                                        text = if (isUk) "Текст або пункти слайда..." else "Slide text or bullets...",
+                                                        style = MaterialTheme.typography.bodyLarge.copy(color = pal.muted.copy(alpha = 0.6f))
+                                                    )
+                                                }
+                                                inner()
+                                            }
+                                        },
+                                        modifier = mod.heightIn(min = 100.dp)
                                     )
+                                }
+
+                                if (slideBmp != null && viewport.sizeClass != ViewportClass.COMPACT) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        bodyField(Modifier.weight(1.1f))
+                                        Image(
+                                            bitmap = slideBmp.asImageBitmap(),
+                                            contentDescription = current.title,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .weight(0.9f)
+                                                .heightIn(min = 140.dp, max = 240.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                        )
+                                    }
+                                } else {
+                                    bodyField(Modifier.fillMaxWidth())
+                                    if (slideBmp != null) {
+                                        Image(
+                                            bitmap = slideBmp.asImageBitmap(),
+                                            contentDescription = current.title,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 140.dp, max = 240.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
+
+                    OutlinedTextField(
+                        value = current.notes,
+                        onValueChange = { slides[activeIdx] = current.copy(notes = it) },
+                        label = { Text(strings.pdfTextNote) },
+                        minLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
 
                 // Slide Actions (Present, Image, Reorder, Duplicate, Delete)
@@ -1843,14 +2136,6 @@ fun SlideDeckEditorScreen(
                         }
                     }
                 }
-
-                OutlinedTextField(
-                    value = current.notes,
-                    onValueChange = { slides[activeIdx] = current.copy(notes = it) },
-                    label = { Text(strings.pdfTextNote) },
-                    minLines = 3,
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         }
     }
@@ -1870,5 +2155,364 @@ fun SlideDeckEditorScreen(
             onAskQuestion = { q, cloud, _ -> viewModel.askDocumentQuestion(doc.id, doc.title, plainText, q, cloud) },
             onDismiss = { showAiSheet = false }
         )
+    }
+}
+
+@Composable
+private fun VisualSlideCanvas(
+    slide: SlideItem,
+    slideIndex: Int,
+    totalSlides: Int,
+    prefs: UserPreferences,
+    modifier: Modifier = Modifier
+) {
+    val pal = slidePaletteFor(slide.themePreset)
+    val bgColor = parseColorHex(slide.backgroundColorHex) ?: pal.bg
+    val isDarkBg = bgColor.luminance() < 0.42f
+    val fallbackTextColor = if (isDarkBg) Color(0xFFF3F5F7) else Color(0xFF1F2421)
+    val fallbackMutedColor = if (isDarkBg) Color(0xFFB5BCC4) else Color(0xFF5D5A55)
+    val safeAspect = slide.aspectRatio.coerceIn(0.65f, 2.2f)
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = bgColor),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        modifier = modifier.aspectRatio(safeAspect)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(bgColor)
+        ) {
+            val canvasW = maxWidth
+            val canvasH = maxHeight
+            val scaleRatio = (canvasW.value / 720f).coerceIn(0.35f, 1.35f)
+
+            // 1. Background image (from slide, layout, or master)
+            if (slide.backgroundImagePath.isNotBlank()) {
+                val bgBmp = rememberDecodedLocalBitmap(slide.backgroundImagePath, maxDimPx = 1400)
+                if (bgBmp != null) {
+                    Image(
+                        bitmap = bgBmp.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+
+            if (slide.elements.isNotEmpty()) {
+                // 2. Positioned visual OOXML shapes, images, and tables
+                slide.elements.forEach { el ->
+                    val boxMod = Modifier
+                        .offset(
+                            x = canvasW * el.xFrac.coerceIn(0f, 0.96f),
+                            y = canvasH * el.yFrac.coerceIn(0f, 0.96f)
+                        )
+                        .size(
+                            width = canvasW * el.wFrac.coerceIn(0.04f, 1f),
+                            height = canvasH * el.hFrac.coerceIn(0.04f, 1f)
+                        )
+                    VisualElementView(
+                        element = el,
+                        scaleRatio = scaleRatio,
+                        fallbackTextColor = fallbackTextColor,
+                        fallbackAccentColor = pal.accent,
+                        fontFamily = prefs.readerFont.fontFamily,
+                        modifier = boxMod
+                    )
+                }
+            } else {
+                // 3. Fallback styled visual card for created/legacy slides without explicit coordinates
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .background(pal.accent)
+                        .align(Alignment.TopCenter)
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding((16f * scaleRatio).coerceIn(10f, 24f).dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy((8f * scaleRatio).coerceIn(4f, 12f).dp)
+                ) {
+                    if (slide.title.isNotBlank()) {
+                        Text(
+                            text = slide.title,
+                            fontFamily = prefs.readerFont.fontFamily,
+                            fontSize = (24f * scaleRatio).coerceIn(13f, 28f).sp,
+                            lineHeight = (30f * scaleRatio).coerceIn(16f, 34f).sp,
+                            fontWeight = FontWeight.Bold,
+                            color = pal.accent
+                        )
+                    }
+                    when (slide.layout) {
+                        SlideLayout.BIG_STAT -> {
+                            Row(
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = slide.statValue.ifBlank { "94%" },
+                                    fontFamily = prefs.codeFont.fontFamily,
+                                    fontSize = (38f * scaleRatio).coerceIn(20f, 44f).sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = fallbackTextColor
+                                )
+                                if (slide.statLabel.isNotBlank()) {
+                                    Text(
+                                        text = slide.statLabel,
+                                        fontSize = (15f * scaleRatio).coerceIn(10f, 18f).sp,
+                                        color = fallbackMutedColor,
+                                        modifier = Modifier.padding(bottom = 4.dp)
+                                    )
+                                }
+                            }
+                            if (slide.body.isNotBlank()) {
+                                Text(
+                                    text = slide.body,
+                                    fontFamily = prefs.readerFont.fontFamily,
+                                    fontSize = (15f * scaleRatio).coerceIn(10f, 18f).sp,
+                                    color = fallbackTextColor
+                                )
+                            }
+                        }
+                        SlideLayout.TWO_COLUMN -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = slide.body,
+                                    fontFamily = prefs.readerFont.fontFamily,
+                                    fontSize = (14f * scaleRatio).coerceIn(9.5f, 17f).sp,
+                                    color = fallbackTextColor,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = slide.rightColumnBody,
+                                    fontFamily = prefs.readerFont.fontFamily,
+                                    fontSize = (14f * scaleRatio).coerceIn(9.5f, 17f).sp,
+                                    color = fallbackTextColor,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        else -> {
+                            val allImages = (listOf(slide.imagePath) + slide.extraImagePaths)
+                                .filter { it.isNotBlank() }
+                                .distinct()
+                            if (allImages.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    if (slide.body.isNotBlank()) {
+                                        Text(
+                                            text = slide.body,
+                                            fontFamily = prefs.readerFont.fontFamily,
+                                            fontSize = (15f * scaleRatio).coerceIn(9.5f, 18f).sp,
+                                            lineHeight = (21f * scaleRatio).coerceIn(13f, 25f).sp,
+                                            fontStyle = if (slide.layout == SlideLayout.QUOTE_HERO) FontStyle.Italic else FontStyle.Normal,
+                                            color = fallbackTextColor,
+                                            modifier = Modifier.weight(1.1f)
+                                        )
+                                    }
+                                    val firstBmp = rememberDecodedLocalBitmap(allImages.first(), maxDimPx = 1000)
+                                    if (firstBmp != null) {
+                                        Image(
+                                            bitmap = firstBmp.asImageBitmap(),
+                                            contentDescription = slide.title,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .weight(0.9f)
+                                                .heightIn(max = canvasH * 0.62f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                        )
+                                    }
+                                }
+                            } else if (slide.body.isNotBlank()) {
+                                Text(
+                                    text = if (slide.layout == SlideLayout.QUOTE_HERO) "«${slide.body}»" else slide.body,
+                                    fontFamily = prefs.readerFont.fontFamily,
+                                    fontSize = (16f * scaleRatio).coerceIn(10f, 19f).sp,
+                                    lineHeight = (22f * scaleRatio).coerceIn(14f, 26f).sp,
+                                    fontStyle = if (slide.layout == SlideLayout.QUOTE_HERO) FontStyle.Italic else FontStyle.Normal,
+                                    color = fallbackTextColor
+                                )
+                            }
+                        }
+                    }
+
+                    slide.tables.forEach { tbl ->
+                        VisualSlideTable(
+                            rows = tbl,
+                            scaleRatio = scaleRatio,
+                            accentColor = pal.accent,
+                            textColor = fallbackTextColor,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            // Subtle slide counter badge
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = (if (isDarkBg) Color.Black else Color.White).copy(alpha = 0.62f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+            ) {
+                Text(
+                    text = "${slideIndex + 1}/$totalSlides",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = fallbackTextColor,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VisualElementView(
+    element: SlideVisualElement,
+    scaleRatio: Float,
+    fallbackTextColor: Color,
+    fallbackAccentColor: Color,
+    fontFamily: androidx.compose.ui.text.font.FontFamily,
+    modifier: Modifier = Modifier
+) {
+    when (element.kind) {
+        SlideVisualKind.IMAGE -> {
+            val bmp = rememberDecodedLocalBitmap(element.imagePath, maxDimPx = 1100)
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = modifier.clip(RoundedCornerShape(4.dp))
+                )
+            }
+        }
+        SlideVisualKind.TABLE -> {
+            VisualSlideTable(
+                rows = element.tableRows,
+                scaleRatio = scaleRatio,
+                accentColor = fallbackAccentColor,
+                textColor = fallbackTextColor,
+                modifier = modifier
+            )
+        }
+        SlideVisualKind.TEXT_SHAPE -> {
+            val fillCol = parseColorHex(element.fillColorHex)
+            val strokeCol = parseColorHex(element.borderColorHex)
+            val txtCol = parseColorHex(element.textColorHex) ?: when {
+                fillCol != null && fillCol.alpha > 0.4f -> {
+                    if (fillCol.luminance() < 0.45f) Color(0xFFF4F6F8) else Color(0xFF1E2225)
+                }
+                else -> fallbackTextColor
+            }
+            val shape = when (element.shapeType.lowercase()) {
+                "ellipse", "oval" -> CircleShape
+                "roundrect", "round1rect", "round2samerec" -> RoundedCornerShape(8.dp)
+                else -> RoundedCornerShape(3.dp)
+            }
+            Surface(
+                shape = shape,
+                color = fillCol ?: Color.Transparent,
+                border = strokeCol?.let { BorderStroke(1.dp, it) },
+                modifier = modifier
+            ) {
+                if (element.text.isNotBlank()) {
+                    val textAlign = when (element.align) {
+                        BlockAlign.CENTER -> TextAlign.Center
+                        BlockAlign.END -> TextAlign.End
+                        BlockAlign.JUSTIFY -> TextAlign.Justify
+                        BlockAlign.START -> TextAlign.Start
+                    }
+                    val scaledSp = (element.fontSizeSp * scaleRatio).coerceIn(8.5f, 30f)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = (6f * scaleRatio).coerceIn(2f, 10f).dp, vertical = 2.dp),
+                        contentAlignment = when (element.align) {
+                            BlockAlign.CENTER -> Alignment.Center
+                            BlockAlign.END -> Alignment.TopEnd
+                            BlockAlign.START, BlockAlign.JUSTIFY -> Alignment.TopStart
+                        }
+                    ) {
+                        Text(
+                            text = element.text,
+                            fontFamily = fontFamily,
+                            fontSize = scaledSp.sp,
+                            lineHeight = (scaledSp * 1.25f).sp,
+                            fontWeight = if (element.isBold) FontWeight.Bold else FontWeight.Normal,
+                            fontStyle = if (element.isItalic) FontStyle.Italic else FontStyle.Normal,
+                            textAlign = textAlign,
+                            color = txtCol,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Box(Modifier.fillMaxSize())
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VisualSlideTable(
+    rows: List<List<String>>,
+    scaleRatio: Float,
+    accentColor: Color,
+    textColor: Color,
+    modifier: Modifier = Modifier
+) {
+    if (rows.isEmpty()) return
+    val cellSp = (11.5f * scaleRatio).coerceIn(7.5f, 13f).sp
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = textColor.copy(alpha = 0.05f),
+        border = BorderStroke(0.8.dp, textColor.copy(alpha = 0.22f)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+        ) {
+            rows.take(12).forEachIndexed { rIdx, row ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (rIdx == 0) accentColor.copy(alpha = 0.18f) else Color.Transparent)
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    row.forEach { cell ->
+                        Text(
+                            text = cell,
+                            fontSize = cellSp,
+                            lineHeight = (cellSp.value * 1.2f).sp,
+                            fontWeight = if (rIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                            color = textColor,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                if (rIdx < rows.lastIndex) {
+                    HorizontalDivider(color = textColor.copy(alpha = 0.14f), thickness = 0.5.dp)
+                }
+            }
+        }
     }
 }

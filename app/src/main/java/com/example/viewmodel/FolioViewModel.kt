@@ -175,6 +175,7 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
     fun setReaderAutoScrollSpeed(speed: Float) = viewModelScope.launch { prefsRepo.setReaderAutoScrollSpeed(speed) }
     fun setPdfAutoCropMargins(enabled: Boolean) = viewModelScope.launch { prefsRepo.setPdfAutoCropMargins(enabled) }
     fun setPdfDefaultLayoutMode(modeId: String) = viewModelScope.launch { prefsRepo.setPdfDefaultLayoutMode(modeId) }
+    fun setPdfScrollMode(enabled: Boolean) = viewModelScope.launch { prefsRepo.setPdfScrollMode(enabled) }
     fun setOfficeProMode(enabled: Boolean) = viewModelScope.launch { prefsRepo.setOfficeProMode(enabled) }
 
     fun importCustomFont(uri: Uri) {

@@ -45,6 +45,7 @@ data class UserPreferences(
     // Smart adaptive PDF defaults
     val pdfAutoCropMargins: Boolean = true,
     val pdfDefaultLayoutMode: String = "auto",
+    val pdfScrollMode: Boolean = true,
     // Office Suite complexity mode: false = Simple mobile mode, true = Full Pro Office (Pivot, 55+ formulas, Charts, Word Tables, Slide Studio)
     val officeProMode: Boolean = true
 )
@@ -77,6 +78,7 @@ class UserPreferencesRepository(private val context: Context) {
         val READER_AUTO_SCROLL = floatPreferencesKey("reader_auto_scroll_speed")
         val PDF_AUTO_CROP = booleanPreferencesKey("pdf_auto_crop_margins")
         val PDF_LAYOUT_MODE = stringPreferencesKey("pdf_default_layout_mode")
+        val PDF_SCROLL_MODE = booleanPreferencesKey("pdf_scroll_mode")
         val OFFICE_PRO_MODE = booleanPreferencesKey("office_pro_mode")
     }
 
@@ -106,6 +108,7 @@ class UserPreferencesRepository(private val context: Context) {
             readerAutoScrollSpeed = p[Keys.READER_AUTO_SCROLL] ?: 1.0f,
             pdfAutoCropMargins = p[Keys.PDF_AUTO_CROP] ?: true,
             pdfDefaultLayoutMode = p[Keys.PDF_LAYOUT_MODE] ?: "auto",
+            pdfScrollMode = p[Keys.PDF_SCROLL_MODE] ?: true,
             officeProMode = p[Keys.OFFICE_PRO_MODE] ?: true
         )
     }
@@ -207,6 +210,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setPdfDefaultLayoutMode(modeId: String) {
         context.dataStore.edit { it[Keys.PDF_LAYOUT_MODE] = modeId }
+    }
+
+    suspend fun setPdfScrollMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.PDF_SCROLL_MODE] = enabled }
     }
 
     suspend fun setOfficeProMode(enabled: Boolean) {

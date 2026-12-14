@@ -1,11 +1,14 @@
 package com.example
 
 import com.example.domain.DocumentFormat
+import com.example.engine.BlockAlign
 import com.example.engine.BlockKind
 import com.example.engine.ExcelProEngine
+import com.example.engine.LegacyAndArchiveFormatEngine
 import com.example.engine.OfficeDocumentEngine
 import com.example.engine.SheetData
 import com.example.engine.SlideThemePreset
+import com.example.engine.SlideVisualKind
 import com.example.engine.WorkbookData
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -344,5 +347,196 @@ class OfficeDocumentEngineTest {
         val pdfNoExt = File(dir, "pdf_export")
         pdfNoExt.writeBytes("%PDF-1.7\n".toByteArray())
         assertEquals(DocumentFormat.PDF, OfficeDocumentEngine.detectFormatFromFileContent(pdfNoExt))
+    }
+
+    @Test
+    fun `readDocxFile handles UTF-8 BOM altChunk malformed XML and misnamed HTML or RTF`() {
+        val dir = tempFolder.newFolder("docx_edge_cases")
+
+        // 1. UTF-8 BOM before XML declaration + malformed attribute that trips strict XML pull parser
+        val bomBytes = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+            """<?xml version="1.0" encoding="UTF-8"?>
+               <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                 <w:body>
+                   <w:p><w:r><w:t>Документ з BOM-заголовком</w:t></w:r></w:p>
+                   <w:p><w:r><w:t>Другий абзац тексту</w:t></w:r></w:p>
+                 </w:body>
+               </w:document>""".toByteArray()
+        val bomDocx = File(dir, "with_bom.docx")
+        bomDocx.writeBytes(buildZipBytes(mapOf("word/document.xml" to bomBytes)))
+        val bomText = OfficeDocumentEngine.blocksToPlainText(OfficeDocumentEngine.readDocxFile(bomDocx))
+        assertTrue(bomText.contains("Документ з BOM-заголовком"))
+        assertTrue(bomText.contains("Другий абзац тексту"))
+
+        // 2. DOCX whose body references an HTML <w:altChunk>
+        val altChunkDocx = File(dir, "altchunk.docx")
+        altChunkDocx.writeBytes(
+            buildZipBytes(
+                mapOf(
+                    "word/document.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                                    xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                          <w:body><w:altChunk r:id="rChunk1"/></w:body>
+                        </w:document>""".toByteArray(),
+                    "word/_rels/document.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                          <Relationship Id="rChunk1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk.htm"/>
+                        </Relationships>""".toByteArray(),
+                    "word/afchunk.htm" to "<html><body><h1>Договір</h1><p>Текст із HTML altChunk</p></body></html>".toByteArray()
+                )
+            )
+        )
+        val altText = OfficeDocumentEngine.blocksToPlainText(OfficeDocumentEngine.readDocxFile(altChunkDocx))
+        assertTrue(altText.contains("Договір"))
+        assertTrue(altText.contains("Текст із HTML altChunk"))
+
+        // 3. Broken XML triggering pure regex text extraction fallback (never 0 characters)
+        val brokenDocx = File(dir, "broken_xml.docx")
+        brokenDocx.writeBytes(
+            buildZipBytes(
+                mapOf(
+                    "word/document.xml" to """<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t unclosed="1 & bad>Аварійний текст</w:t></w:r></w:p></w:body></w:document>""".toByteArray()
+                )
+            )
+        )
+        val brokenBlocks = OfficeDocumentEngine.readDocxFile(brokenDocx)
+        val brokenText = OfficeDocumentEngine.blocksToPlainText(brokenBlocks)
+        assertTrue(brokenText.contains("Аварійний текст"))
+
+        // 4. HTML file saved with .doc extension via LegacyAndArchiveFormatEngine
+        val htmlAsDoc = File(dir, "misnamed_report.doc")
+        htmlAsDoc.writeText("<html><body><h2>Звіт HTML</h2><p>Рядок зі старого .doc файлу</p></body></html>")
+        val legacyText = OfficeDocumentEngine.blocksToPlainText(LegacyAndArchiveFormatEngine.readLegacyDoc(htmlAsDoc))
+        assertTrue(legacyText.contains("Звіт HTML"))
+        assertTrue(legacyText.contains("Рядок зі старого .doc файлу"))
+    }
+
+    @Test
+    fun `readPptxFile parses visual shapes theme colors layout backgrounds groups multiple images and tables`() {
+        val fakePng1 = ByteArray(128).apply {
+            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1).copyInto(this)
+        }
+        val fakePng2 = ByteArray(160).apply {
+            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 2).copyInto(this)
+        }
+        val dir = tempFolder.newFolder("pptx_visual_dir")
+        val pptxFile = File(dir, "deck.pptx")
+        pptxFile.writeBytes(
+            buildZipBytes(
+                mapOf(
+                    "ppt/presentation.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                          <p:sldIdLst><p:sldId id="256" r:id="rIdS1"/></p:sldIdLst>
+                          <p:sldSz cx="12192000" cy="6858000"/>
+                        </p:presentation>""".toByteArray(),
+                    "ppt/_rels/presentation.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                          <Relationship Id="rIdS1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+                          <Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+                        </Relationships>""".toByteArray(),
+                    "ppt/theme/theme1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                          <a:themeElements>
+                            <a:clrScheme name="Custom">
+                              <a:dk1><a:srgbClr val="101820"/></a:dk1>
+                              <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+                              <a:accent1><a:srgbClr val="2E6B4F"/></a:accent1>
+                            </a:clrScheme>
+                          </a:themeElements>
+                        </a:theme>""".toByteArray(),
+                    "ppt/slideLayouts/slideLayout1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                          <p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="162238"/></a:solidFill></p:bgPr></p:bg></p:cSld>
+                        </p:sldLayout>""".toByteArray(),
+                    "ppt/slides/_rels/slide1.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                          <Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+                          <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/img1.png"/>
+                          <Relationship Id="rIdImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/img2.png"/>
+                        </Relationships>""".toByteArray(),
+                    "ppt/media/img1.png" to fakePng1,
+                    "ppt/media/img2.png" to fakePng2,
+                    "ppt/slides/slide1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                               xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                          <p:cSld>
+                            <p:spTree>
+                              <p:sp>
+                                <p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                                <p:spPr>
+                                  <a:xfrm><a:off x="609600" y="342900"/><a:ext cx="10972800" cy="1028700"/></a:xfrm>
+                                  <a:prstGeom prst="roundRect"/>
+                                  <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+                                </p:spPr>
+                                <p:txBody>
+                                  <a:p><a:pPr algn="ctr"/><a:r><a:rPr b="1" sz="3200"/><a:t>Візуальна презентація</a:t></a:r></a:p>
+                                </p:txBody>
+                              </p:sp>
+                              <p:grpSp>
+                                <p:grpSpPr>
+                                  <a:xfrm>
+                                    <a:off x="609600" y="1714500"/><a:ext cx="5486400" cy="2057400"/>
+                                    <a:chOff x="0" y="0"/><a:chExt cx="5486400" cy="2057400"/>
+                                  </a:xfrm>
+                                </p:grpSpPr>
+                                <p:sp>
+                                  <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="5486400" cy="1028700"/></a:xfrm></p:spPr>
+                                  <p:txBody><a:p><a:r><a:t>Елемент у групі</a:t></a:r></a:p></p:txBody>
+                                </p:sp>
+                              </p:grpSp>
+                              <p:pic>
+                                <p:blipFill><a:blip r:embed="rIdImg1"/></p:blipFill>
+                                <p:spPr><a:xfrm><a:off x="6400000" y="1714500"/><a:ext cx="2400000" cy="1800000"/></a:xfrm></p:spPr>
+                              </p:pic>
+                              <p:pic>
+                                <p:blipFill><a:blip r:embed="rIdImg2"/></p:blipFill>
+                                <p:spPr><a:xfrm><a:off x="9000000" y="1714500"/><a:ext cx="2400000" cy="1800000"/></a:xfrm></p:spPr>
+                              </p:pic>
+                              <p:graphicFrame>
+                                <p:xfrm><a:off x="609600" y="4000000"/><a:ext cx="10000000" cy="2000000"/></p:xfrm>
+                                <a:graphic><a:graphicData>
+                                  <a:tbl>
+                                    <a:tr>
+                                      <a:tc><a:txBody><a:p><a:r><a:t>Місяць</a:t></a:r></a:p></a:txBody></a:tc>
+                                      <a:tc><a:txBody><a:p><a:r><a:t>Продажі</a:t></a:r></a:p></a:txBody></a:tc>
+                                    </a:tr>
+                                  </a:tbl>
+                                </a:graphicData></a:graphic>
+                              </p:graphicFrame>
+                            </p:spTree>
+                          </p:cSld>
+                        </p:sld>""".toByteArray()
+                )
+            )
+        )
+
+        val mediaOut = tempFolder.newFolder("pptx_out_media")
+        val deck = OfficeDocumentEngine.readPptxFile(pptxFile, mediaOut)
+        assertEquals(1, deck.slides.size)
+        val s = deck.slides.first()
+        assertEquals(16f / 9f, s.aspectRatio, 0.05f)
+        assertEquals("#162238", s.backgroundColorHex)
+        assertEquals(SlideThemePreset.ROYAL_NAVY, s.themePreset)
+        assertEquals("Візуальна презентація", s.title)
+        assertTrue(s.body.contains("Елемент у групі"))
+        assertTrue(s.extraImagePaths.size == 2)
+        assertTrue(s.tables.isNotEmpty())
+
+        val titleEl = s.elements.firstOrNull { it.kind == SlideVisualKind.TEXT_SHAPE && it.text.contains("Візуальна") }
+        assertNotNull(titleEl)
+        assertEquals("#2E6B4F", titleEl!!.fillColorHex)
+        assertEquals(BlockAlign.CENTER, titleEl.align)
+        assertTrue(titleEl.isBold)
+
+        val imgEls = s.elements.filter { it.kind == SlideVisualKind.IMAGE }
+        assertEquals(2, imgEls.size)
+        assertTrue(imgEls.all { File(it.imagePath).exists() })
+
+        val tblEl = s.elements.firstOrNull { it.kind == SlideVisualKind.TABLE }
+        assertNotNull(tblEl)
+        assertEquals(listOf(listOf("Місяць", "Продажі")), tblEl!!.tableRows)
     }
 }

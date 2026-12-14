@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -858,6 +859,65 @@ fun UniversalReaderScreen(
                             modifier = Modifier.size(36.dp)
                         ) {
                             Icon(Icons.AutoMirrored.Filled.NavigateNext, "Next")
+                        }
+                    }
+
+                    // Quick Scroll vs Paged Mode Pill Strip
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        item {
+                            FilterChip(
+                                selected = !prefs.readerPagedMode,
+                                onClick = {
+                                    val nextPaged = !prefs.readerPagedMode
+                                    viewModel.setReaderPagedMode(nextPaged)
+                                    viewModel.postMessage(
+                                        if (!nextPaged) (if (isUk) "Режим: Прокрутка" else "Mode: Scroll")
+                                        else (if (isUk) "Режим: Посторінково" else "Mode: Paged")
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        if (!prefs.readerPagedMode) (if (isUk) "Прокрутка" else "Scroll")
+                                        else (if (isUk) "Посторінково" else "Paged"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (!prefs.readerPagedMode) Icons.Filled.ViewAgenda else Icons.Filled.MenuBook,
+                                        null,
+                                        Modifier.size(15.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("reader_scroll_mode_toggle")
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = autoScrollActive,
+                                onClick = { autoScrollActive = !autoScrollActive },
+                                label = {
+                                    Text(
+                                        if (isUk) "Автоскрол" else "Auto-Scroll",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (autoScrollActive) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        null,
+                                        Modifier.size(15.dp)
+                                    )
+                                }
+                            )
                         }
                     }
 

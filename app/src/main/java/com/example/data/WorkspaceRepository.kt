@@ -426,9 +426,9 @@ fun main() {
         val mediaDir = officeMediaDir(doc.id)
         val actualFormat = OfficeDocumentEngine.detectFormatFromFileContent(file) ?: DocumentFormat.fromId(doc.formatName)
         when (actualFormat) {
-            DocumentFormat.DOCX -> file.inputStream().use { OfficeDocumentEngine.readDocx(it, mediaDir) }
+            DocumentFormat.DOCX -> OfficeDocumentEngine.readDocxFile(file, mediaDir)
             DocumentFormat.DOC -> if (OfficeDocumentEngine.isZipArchive(file)) {
-                file.inputStream().use { OfficeDocumentEngine.readDocx(it, mediaDir) }
+                OfficeDocumentEngine.readDocxFile(file, mediaDir)
             } else {
                 com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file)
             }
@@ -496,11 +496,11 @@ fun main() {
         val actualFormat = OfficeDocumentEngine.detectFormatFromFileContent(file) ?: DocumentFormat.fromId(doc.formatName)
         when (actualFormat) {
             DocumentFormat.PPT -> if (OfficeDocumentEngine.isZipArchive(file)) {
-                file.inputStream().use { OfficeDocumentEngine.readPptx(it, mediaDir) }
+                OfficeDocumentEngine.readPptxFile(file, mediaDir)
             } else {
                 com.example.engine.LegacyAndArchiveFormatEngine.readLegacyPpt(file)
             }
-            else -> file.inputStream().use { OfficeDocumentEngine.readPptx(it, mediaDir) }
+            else -> OfficeDocumentEngine.readPptxFile(file, mediaDir)
         }
     }
 
@@ -581,7 +581,7 @@ fun main() {
             DocumentFormat.FB2 -> EbookAndPdfEngine.parseFb2(file.readText(Charsets.UTF_8), doc.title, coverFile)
             DocumentFormat.MOBI -> com.example.engine.LegacyAndArchiveFormatEngine.parseMobi(file, doc.title)
             DocumentFormat.DJVU -> com.example.engine.LegacyAndArchiveFormatEngine.parseDjvu(file, doc.title)
-            DocumentFormat.DOCX -> EbookAndPdfEngine.fromRichBlocks(doc.title, file.inputStream().use { OfficeDocumentEngine.readDocx(it) })
+            DocumentFormat.DOCX -> EbookAndPdfEngine.fromRichBlocks(doc.title, OfficeDocumentEngine.readDocxFile(file, officeMediaDir(doc.id)))
             DocumentFormat.DOC -> EbookAndPdfEngine.fromRichBlocks(doc.title, com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file))
             DocumentFormat.ODT -> EbookAndPdfEngine.fromRichBlocks(doc.title, file.inputStream().use { OfficeDocumentEngine.readOdt(it) })
             DocumentFormat.RTF -> EbookAndPdfEngine.fromRichBlocks(doc.title, OfficeDocumentEngine.readRtf(file.readText(Charsets.UTF_8)))
@@ -611,7 +611,7 @@ fun main() {
                     }
                     "md" -> {
                         val md = when (format) {
-                            DocumentFormat.DOCX -> OfficeDocumentEngine.blocksToMarkdown(file.inputStream().use { OfficeDocumentEngine.readDocx(it) })
+                            DocumentFormat.DOCX -> OfficeDocumentEngine.blocksToMarkdown(OfficeDocumentEngine.readDocxFile(file))
                             DocumentFormat.DOC -> OfficeDocumentEngine.blocksToMarkdown(com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file))
                             DocumentFormat.ODT -> OfficeDocumentEngine.blocksToMarkdown(file.inputStream().use { OfficeDocumentEngine.readOdt(it) })
                             else -> extractPlainText(file, format)
@@ -683,7 +683,7 @@ fun main() {
 
     private fun extractPlainText(file: File, format: DocumentFormat): String = runCatching {
         when (format) {
-            DocumentFormat.DOCX -> OfficeDocumentEngine.blocksToPlainText(file.inputStream().use { OfficeDocumentEngine.readDocx(it) })
+            DocumentFormat.DOCX -> OfficeDocumentEngine.blocksToPlainText(OfficeDocumentEngine.readDocxFile(file))
             DocumentFormat.DOC -> OfficeDocumentEngine.blocksToPlainText(com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file))
             DocumentFormat.ODT -> OfficeDocumentEngine.blocksToPlainText(file.inputStream().use { OfficeDocumentEngine.readOdt(it) })
             DocumentFormat.RTF -> OfficeDocumentEngine.blocksToPlainText(OfficeDocumentEngine.readRtf(file.readText(Charsets.UTF_8)))
@@ -698,8 +698,11 @@ fun main() {
                 }
             }
             DocumentFormat.PPTX, DocumentFormat.PPT -> {
-                val deck = if (format == DocumentFormat.PPT) com.example.engine.LegacyAndArchiveFormatEngine.readLegacyPpt(file)
-                else file.inputStream().use { OfficeDocumentEngine.readPptx(it) }
+                val deck = if (format == DocumentFormat.PPT && !OfficeDocumentEngine.isZipArchive(file)) {
+                    com.example.engine.LegacyAndArchiveFormatEngine.readLegacyPpt(file)
+                } else {
+                    OfficeDocumentEngine.readPptxFile(file)
+                }
                 deck.slides.mapIndexed { i, s -> "Slide ${i + 1}: ${s.title}\n${s.body}\n${s.notes}" }.joinToString("\n\n")
             }
             DocumentFormat.EPUB -> file.inputStream().use { EbookAndPdfEngine.parseEpub(it, file.name).plainText }

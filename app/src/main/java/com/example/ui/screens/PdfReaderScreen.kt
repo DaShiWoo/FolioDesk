@@ -10,6 +10,7 @@ import android.graphics.Path as AndroidPath
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -20,6 +21,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -40,10 +44,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.NavigateBefore
 import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.automirrored.filled.Undo
@@ -97,6 +103,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -139,7 +146,10 @@ import com.example.ui.theme.VolumeKeyDirection
 import com.example.viewmodel.DocAiUiState
 import com.example.viewmodel.FolioViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
@@ -237,6 +247,26 @@ fun PdfViewerAnnotatorScreen(
 
     var rendererHolder by remember(doc.id) { mutableStateOf<Pair<ParcelFileDescriptor, PdfRenderer>?>(null) }
     var restoredInitialProgress by remember(doc.id) { mutableStateOf(false) }
+    val pdfRenderMutex = remember(doc.id) { Mutex() }
+    var bitmapCacheEpoch by remember(doc.id) { mutableIntStateOf(0) }
+    val bitmapCache = remember(doc.id) {
+        object : LruCache<String, Bitmap>(28 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+        }
+    }
+    val pdfScrollListState = rememberLazyListState()
+    var scrolledToInitialPage by remember(doc.id) { mutableStateOf(false) }
+
+    fun jumpToVirtualPage(targetIdx: Int, animate: Boolean = true) {
+        val clamped = targetIdx.coerceIn(0, (virtualPages.size - 1).coerceAtLeast(0))
+        currentVirtualIdx = clamped
+        if (prefs.pdfScrollMode && layoutMode != PdfLayoutMode.REFLOW_TEXT && virtualPages.isNotEmpty()) {
+            scope.launch {
+                if (animate) pdfScrollListState.animateScrollToItem(clamped)
+                else pdfScrollListState.scrollToItem(clamped)
+            }
+        }
+    }
 
     // Keep screen awake when enabled in reader settings
     DisposableEffect(prefs.readerKeepScreenOn) {
@@ -257,15 +287,15 @@ fun PdfViewerAnnotatorScreen(
         onDispose { hardwareBridge.captureVolumeKeys = false }
     }
 
-    LaunchedEffect(prefs.readerVolumeKeyNav, virtualPages.size) {
+    LaunchedEffect(prefs.readerVolumeKeyNav, virtualPages.size, prefs.pdfScrollMode) {
         if (!prefs.readerVolumeKeyNav) return@LaunchedEffect
         hardwareBridge.volumeEvents.collect { dir ->
             when (dir) {
                 VolumeKeyDirection.NEXT_PAGE -> {
-                    if (currentVirtualIdx < virtualPages.lastIndex) currentVirtualIdx++
+                    if (currentVirtualIdx < virtualPages.lastIndex) jumpToVirtualPage(currentVirtualIdx + 1)
                 }
                 VolumeKeyDirection.PREV_PAGE -> {
-                    if (currentVirtualIdx > 0) currentVirtualIdx--
+                    if (currentVirtualIdx > 0) jumpToVirtualPage(currentVirtualIdx - 1)
                 }
             }
         }
@@ -282,6 +312,7 @@ fun PdfViewerAnnotatorScreen(
         }.getOrNull()
         rendererHolder = holder
         onDispose {
+            bitmapCache.evictAll()
             runCatching { holder?.second?.close() }
             runCatching { holder?.first?.close() }
         }
@@ -324,7 +355,9 @@ fun PdfViewerAnnotatorScreen(
         val prevPhysical = virtualPages.getOrNull(currentVirtualIdx)?.physicalPageIndex ?: 0
         val effectiveBuildMode = if (layoutMode == PdfLayoutMode.REFLOW_TEXT) PdfLayoutMode.SINGLE_PAGE else layoutMode
         val built = withContext(Dispatchers.IO) {
-            PdfSmartEngine.buildVirtualPages(renderer, effectiveBuildMode)
+            pdfRenderMutex.withLock {
+                PdfSmartEngine.buildVirtualPages(renderer, effectiveBuildMode)
+            }
         }
         virtualPages = built
 
@@ -338,6 +371,7 @@ fun PdfViewerAnnotatorScreen(
             val matchIdx = built.indexOfFirst { it.physicalPageIndex == prevPhysical }
             currentVirtualIdx = if (matchIdx >= 0) matchIdx else currentVirtualIdx.coerceIn(0, built.lastIndex)
         }
+        scrolledToInitialPage = false
         isBuildingLayout = false
     }
 
@@ -345,23 +379,56 @@ fun PdfViewerAnnotatorScreen(
     val activePhysicalPage = activeVPage?.physicalPageIndex ?: 0
     val hasAutoDetectedSpread = remember(virtualPages) { virtualPages.any { it.detectedSpreadHint } }
 
-    // Render active virtual page bitmap with smart matrix region & optional auto-margin crop
-    LaunchedEffect(rendererHolder, activeVPage, prefs.pdfAutoCropMargins) {
+    // Sync initial scroll position & track active page while scrolling vertically
+    LaunchedEffect(prefs.pdfScrollMode, layoutMode, virtualPages.size, isBuildingLayout) {
+        if (!prefs.pdfScrollMode || layoutMode == PdfLayoutMode.REFLOW_TEXT || isBuildingLayout || virtualPages.isEmpty()) {
+            return@LaunchedEffect
+        }
+        if (!scrolledToInitialPage) {
+            val target = currentVirtualIdx.coerceIn(0, virtualPages.lastIndex)
+            pdfScrollListState.scrollToItem(target)
+            scrolledToInitialPage = true
+        }
+        snapshotFlow { pdfScrollListState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { firstVis ->
+                if (firstVis in virtualPages.indices) {
+                    currentVirtualIdx = firstVis
+                }
+            }
+    }
+
+    // Render active virtual page bitmap (used directly in Paged mode & for OCR/Gemini on current page)
+    LaunchedEffect(rendererHolder, activeVPage, prefs.pdfAutoCropMargins, bitmapCacheEpoch) {
         val renderer = rendererHolder?.second ?: return@LaunchedEffect
         val vPage = activeVPage ?: return@LaunchedEffect
+        val cacheKey = "${vPage.virtualIndex}_${prefs.pdfAutoCropMargins}_$bitmapCacheEpoch"
+        val cached = bitmapCache.get(cacheKey)
+        if (cached != null) {
+            renderedBitmap = cached
+            isRenderingPage = false
+            return@LaunchedEffect
+        }
         isRenderingPage = true
-        val targetW = if (viewport.isLandscape) 1600 else 1360
+        val targetW = if (viewport.isLandscape) 1500 else 1280
         val bmp = withContext(Dispatchers.IO) {
-            PdfSmartEngine.renderVirtualPageBitmap(
-                renderer = renderer,
-                vPage = vPage,
-                autoCropMargins = prefs.pdfAutoCropMargins,
-                targetWidthPx = targetW
-            )
+            pdfRenderMutex.withLock {
+                PdfSmartEngine.renderVirtualPageBitmap(
+                    renderer = renderer,
+                    vPage = vPage,
+                    autoCropMargins = prefs.pdfAutoCropMargins,
+                    targetWidthPx = targetW
+                )
+            }
+        }
+        if (bmp != null) {
+            bitmapCache.put(cacheKey, bmp)
         }
         renderedBitmap = bmp
-        zoomScale = 1f
-        panOffset = Offset.Zero
+        if (!prefs.pdfScrollMode) {
+            zoomScale = 1f
+            panOffset = Offset.Zero
+        }
         isRenderingPage = false
     }
 
@@ -382,57 +449,61 @@ fun PdfViewerAnnotatorScreen(
     fun saveAnnotatedPdf() {
         val renderer = rendererHolder?.second ?: return
         scope.launch(Dispatchers.IO) {
-            val outPdf = PdfDocument()
-            for (pIdx in 0 until renderer.pageCount) {
-                renderer.openPage(pIdx).use { page ->
-                    val info = PdfDocument.PageInfo.Builder(page.width, page.height, pIdx + 1).create()
-                    val outPage = outPdf.startPage(info)
-                    val bmp = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
-                    val c = AndroidCanvas(bmp)
-                    c.drawColor(android.graphics.Color.WHITE)
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                    outPage.canvas.drawBitmap(bmp, null, android.graphics.Rect(0, 0, page.width, page.height), null)
-                    bmp.recycle()
+            pdfRenderMutex.withLock {
+                val outPdf = PdfDocument()
+                for (pIdx in 0 until renderer.pageCount) {
+                    renderer.openPage(pIdx).use { page ->
+                        val info = PdfDocument.PageInfo.Builder(page.width, page.height, pIdx + 1).create()
+                        val outPage = outPdf.startPage(info)
+                        val bmp = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
+                        val c = AndroidCanvas(bmp)
+                        c.drawColor(android.graphics.Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                        outPage.canvas.drawBitmap(bmp, null, android.graphics.Rect(0, 0, page.width, page.height), null)
+                        bmp.recycle()
 
-                    pageStrokes[pIdx]?.forEach { stroke ->
-                        val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                            color = stroke.color.toArgb()
-                            style = AndroidPaint.Style.STROKE
-                            strokeWidth = 3f
-                            strokeCap = AndroidPaint.Cap.ROUND
+                        pageStrokes[pIdx]?.forEach { stroke ->
+                            val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                                color = stroke.color.toArgb()
+                                style = AndroidPaint.Style.STROKE
+                                strokeWidth = 3f
+                                strokeCap = AndroidPaint.Cap.ROUND
+                            }
+                            val path = AndroidPath()
+                            stroke.points.forEachIndexed { i, pt ->
+                                val x = pt.x * page.width
+                                val y = pt.y * page.height
+                                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                            }
+                            outPage.canvas.drawPath(path, paint)
                         }
-                        val path = AndroidPath()
-                        stroke.points.forEachIndexed { i, pt ->
-                            val x = pt.x * page.width
-                            val y = pt.y * page.height
-                            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                        val textPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                            color = android.graphics.Color.rgb(184, 93, 59)
+                            textSize = 14f
                         }
-                        outPage.canvas.drawPath(path, paint)
+                        pageNotes[pIdx]?.forEach { note ->
+                            outPage.canvas.drawText(note.text, note.xFrac * page.width, note.yFrac * page.height, textPaint)
+                        }
+                        outPdf.finishPage(outPage)
                     }
-                    val textPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                        color = android.graphics.Color.rgb(184, 93, 59)
-                        textSize = 14f
-                    }
-                    pageNotes[pIdx]?.forEach { note ->
-                        outPage.canvas.drawText(note.text, note.xFrac * page.width, note.yFrac * page.height, textPaint)
-                    }
-                    outPdf.finishPage(outPage)
                 }
-            }
-            val tmp = File(doc.localPath + ".tmp")
-            tmp.outputStream().use { outPdf.writeTo(it) }
-            outPdf.close()
-            runCatching { rendererHolder?.second?.close() }
-            runCatching { rendererHolder?.first?.close() }
-            val target = File(doc.localPath)
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-            val newPfd = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY)
-            val newRenderer = PdfRenderer(newPfd)
-            withContext(Dispatchers.Main) {
-                rendererHolder = newPfd to newRenderer
-                physicalPageCount = newRenderer.pageCount
-                viewModel.postMessage(strings.saved)
+                val tmp = File(doc.localPath + ".tmp")
+                tmp.outputStream().use { outPdf.writeTo(it) }
+                outPdf.close()
+                runCatching { rendererHolder?.second?.close() }
+                runCatching { rendererHolder?.first?.close() }
+                val target = File(doc.localPath)
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+                val newPfd = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY)
+                val newRenderer = PdfRenderer(newPfd)
+                withContext(Dispatchers.Main) {
+                    bitmapCache.evictAll()
+                    bitmapCacheEpoch++
+                    rendererHolder = newPfd to newRenderer
+                    physicalPageCount = newRenderer.pageCount
+                    viewModel.postMessage(strings.saved)
+                }
             }
         }
     }
@@ -587,7 +658,7 @@ fun PdfViewerAnnotatorScreen(
                                             onClick = {
                                                 val prev = if (activeSearchResultIdx > 0) activeSearchResultIdx - 1 else searchMatches.lastIndex
                                                 activeSearchResultIdx = prev
-                                                currentVirtualIdx = searchMatches[prev].virtualPageIndex.coerceIn(0, (totalVirtual - 1).coerceAtLeast(0))
+                                                jumpToVirtualPage(searchMatches[prev].virtualPageIndex)
                                             }
                                         ) {
                                             Icon(Icons.Filled.KeyboardArrowUp, if (isUk) "Попередній" else "Previous match")
@@ -596,7 +667,7 @@ fun PdfViewerAnnotatorScreen(
                                             onClick = {
                                                 val next = (activeSearchResultIdx + 1) % searchMatches.size
                                                 activeSearchResultIdx = next
-                                                currentVirtualIdx = searchMatches[next].virtualPageIndex.coerceIn(0, (totalVirtual - 1).coerceAtLeast(0))
+                                                jumpToVirtualPage(searchMatches[next].virtualPageIndex)
                                             }
                                         ) {
                                             Icon(Icons.Filled.KeyboardArrowDown, if (isUk) "Наступний" else "Next match")
@@ -637,7 +708,7 @@ fun PdfViewerAnnotatorScreen(
                                                         .width(230.dp)
                                                         .clickable {
                                                             activeSearchResultIdx = idx
-                                                            currentVirtualIdx = hit.virtualPageIndex.coerceIn(0, (totalVirtual - 1).coerceAtLeast(0))
+                                                            jumpToVirtualPage(hit.virtualPageIndex)
                                                         }
                                                 ) {
                                                     Column(modifier = Modifier.padding(8.dp)) {
@@ -698,6 +769,35 @@ fun PdfViewerAnnotatorScreen(
                             if (layoutMode != PdfLayoutMode.REFLOW_TEXT) {
                                 item {
                                     FilterChip(
+                                        selected = prefs.pdfScrollMode,
+                                        onClick = {
+                                            val next = !prefs.pdfScrollMode
+                                            viewModel.setPdfScrollMode(next)
+                                            zoomScale = 1f
+                                            panOffset = Offset.Zero
+                                            scrolledToInitialPage = false
+                                        },
+                                        label = {
+                                            Text(
+                                                if (prefs.pdfScrollMode) (if (isUk) "Прокрутка" else "Scroll")
+                                                else (if (isUk) "Посторінково" else "Paged"),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                if (prefs.pdfScrollMode) Icons.Filled.ViewAgenda else Icons.AutoMirrored.Filled.MenuBook,
+                                                null,
+                                                Modifier.size(15.dp)
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("pdf_scroll_mode_chip")
+                                    )
+                                }
+                                item {
+                                    FilterChip(
                                         selected = prefs.pdfAutoCropMargins,
                                         onClick = { viewModel.setPdfAutoCropMargins(!prefs.pdfAutoCropMargins) },
                                         label = {
@@ -734,7 +834,7 @@ fun PdfViewerAnnotatorScreen(
                                 )
                                 Slider(
                                     value = currentVirtualIdx.toFloat(),
-                                    onValueChange = { currentVirtualIdx = it.roundToInt().coerceIn(0, totalVirtual - 1) },
+                                    onValueChange = { jumpToVirtualPage(it.roundToInt(), animate = false) },
                                     valueRange = 0f..(totalVirtual - 1).coerceAtLeast(1).toFloat(),
                                     modifier = Modifier.weight(1f)
                                 )
@@ -753,7 +853,7 @@ fun PdfViewerAnnotatorScreen(
                         ) {
                             IconButton(
                                 enabled = currentVirtualIdx > 0,
-                                onClick = { currentVirtualIdx-- }
+                                onClick = { jumpToVirtualPage(currentVirtualIdx - 1) }
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.NavigateBefore, "Prev")
                             }
@@ -850,7 +950,7 @@ fun PdfViewerAnnotatorScreen(
 
                             IconButton(
                                 enabled = currentVirtualIdx < totalVirtual - 1,
-                                onClick = { currentVirtualIdx++ }
+                                onClick = { jumpToVirtualPage(currentVirtualIdx + 1) }
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.NavigateNext, "Next")
                             }
@@ -982,10 +1082,280 @@ fun PdfViewerAnnotatorScreen(
                         }
                     }
                 }
+            } else if (isBuildingLayout || virtualPages.isEmpty()) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator()
+                    Text(
+                        text = if (isUk) "Адаптація сторінок PDF під екран..." else "Adapting PDF pages for your screen...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else if (prefs.pdfScrollMode) {
+                // ===== CONTINUOUS VERTICAL SCROLL PDF VIEWER =====
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(drawMode) {
+                            if (!drawMode) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (zoomScale > 1.15f) {
+                                            zoomScale = 1f
+                                            panOffset = Offset.Zero
+                                        } else {
+                                            zoomScale = 1.9f
+                                        }
+                                    },
+                                    onTap = { chromeVisible = !chromeVisible }
+                                )
+                            }
+                        }
+                        .pointerInput(drawMode) {
+                            if (!drawMode) {
+                                awaitEachGesture {
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val pressed = event.changes.count { it.pressed }
+                                        if (pressed >= 2 || zoomScale > 1.05f) {
+                                            val zChange = event.calculateZoom()
+                                            val pChange = event.calculatePan()
+                                            if (zChange != 1f || (zoomScale > 1.05f && kotlin.math.abs(pChange.x) > 0.5f)) {
+                                                val nextZoom = (zoomScale * zChange).coerceIn(1f, 3.5f)
+                                                zoomScale = nextZoom
+                                                panOffset = if (nextZoom > 1.02f) {
+                                                    Offset((panOffset.x + pChange.x).coerceIn(-750f, 750f), 0f)
+                                                } else Offset.Zero
+                                                if (pressed >= 2) {
+                                                    event.changes.forEach { it.consume() }
+                                                }
+                                            }
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                }
+                            }
+                        }
+                ) {
+                    LazyColumn(
+                        state = pdfScrollListState,
+                        userScrollEnabled = !drawMode,
+                        contentPadding = PaddingValues(horizontal = if (chromeVisible) 8.dp else 4.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = zoomScale,
+                                scaleY = zoomScale,
+                                translationX = panOffset.x
+                            )
+                            .testTag("pdf_scroll_list")
+                    ) {
+                        itemsIndexed(virtualPages, key = { _, vp -> vp.virtualIndex }) { _, vPage ->
+                            val cacheKey = "${vPage.virtualIndex}_${prefs.pdfAutoCropMargins}_$bitmapCacheEpoch"
+                            var itemBmp by remember(cacheKey) { mutableStateOf(bitmapCache.get(cacheKey)) }
+                            LaunchedEffect(cacheKey, rendererHolder) {
+                                val existing = bitmapCache.get(cacheKey)
+                                if (existing != null) {
+                                    itemBmp = existing
+                                    return@LaunchedEffect
+                                }
+                                val renderer = rendererHolder?.second ?: return@LaunchedEffect
+                                val targetW = if (viewport.isLandscape) 1440 else 1200
+                                val rendered = withContext(Dispatchers.IO) {
+                                    pdfRenderMutex.withLock {
+                                        PdfSmartEngine.renderVirtualPageBitmap(
+                                            renderer = renderer,
+                                            vPage = vPage,
+                                            autoCropMargins = prefs.pdfAutoCropMargins,
+                                            targetWidthPx = targetW
+                                        )
+                                    }
+                                }
+                                if (rendered != null) {
+                                    bitmapCache.put(cacheKey, rendered)
+                                    itemBmp = rendered
+                                }
+                            }
+
+                            val pageAspect = if (itemBmp != null) {
+                                (itemBmp!!.width.toFloat() / itemBmp!!.height.coerceAtLeast(1).toFloat()).coerceIn(0.42f, 2.5f)
+                            } else {
+                                vPage.aspectRatio
+                            }
+
+                            Card(
+                                shape = RoundedCornerShape(10.dp),
+                                colors = CardDefaults.cardColors(containerColor = Color.White),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(pageAspect)
+                                    .testTag("pdf_scroll_page_${vPage.virtualIndex}")
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    val bmp = itemBmp
+                                    if (bmp == null) {
+                                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                                    } else {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = "PDF Page ${vPage.label}",
+                                            contentScale = ContentScale.Fit,
+                                            colorFilter = colorFilter,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+
+                                    // Ink overlay per physical page in scroll view
+                                    val pIdx = vPage.physicalPageIndex
+                                    val currentList = remember(pIdx, strokeVersion) {
+                                        pageStrokes[pIdx].orEmpty().toList()
+                                    }
+                                    val vRegion = vPage.region
+                                    Canvas(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .then(
+                                                if (drawMode) {
+                                                    Modifier.pointerInput(pIdx, inkColor, vRegion) {
+                                                        detectDragGestures(
+                                                            onDragStart = { pos ->
+                                                                val fx = (pos.x / size.width).coerceIn(0f, 1f)
+                                                                val fy = (pos.y / size.height).coerceIn(0f, 1f)
+                                                                val mapped = Offset(vRegion.left + fx * vRegion.width(), vRegion.top + fy * vRegion.height())
+                                                                activeStrokePoints = listOf(mapped)
+                                                            },
+                                                            onDrag = { change, _ ->
+                                                                change.consume()
+                                                                val fx = (change.position.x / size.width).coerceIn(0f, 1f)
+                                                                val fy = (change.position.y / size.height).coerceIn(0f, 1f)
+                                                                val mapped = Offset(vRegion.left + fx * vRegion.width(), vRegion.top + fy * vRegion.height())
+                                                                activeStrokePoints = activeStrokePoints + mapped
+                                                            },
+                                                            onDragEnd = {
+                                                                if (activeStrokePoints.size > 1) {
+                                                                    pageStrokes.getOrPut(pIdx) { mutableListOf() }
+                                                                        .add(PdfInkStroke(activeStrokePoints, inkColor, 6f))
+                                                                    strokeVersion++
+                                                                }
+                                                                activeStrokePoints = emptyList()
+                                                            }
+                                                        )
+                                                    }
+                                                } else Modifier
+                                            )
+                                    ) {
+                                        fun drawStroke(pts: List<Offset>, color: Color, width: Float) {
+                                            if (pts.size < 2) return
+                                            val path = Path()
+                                            val rx = vRegion.left
+                                            val ry = vRegion.top
+                                            val rw = vRegion.width().coerceAtLeast(0.01f)
+                                            val rh = vRegion.height().coerceAtLeast(0.01f)
+                                            pts.forEachIndexed { idx, p ->
+                                                val x = ((p.x - rx) / rw) * size.width
+                                                val y = ((p.y - ry) / rh) * size.height
+                                                if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                                            }
+                                            drawPath(path, color = color, style = Stroke(width = width, cap = StrokeCap.Round))
+                                        }
+                                        currentList.forEach { drawStroke(it.points, it.color, it.strokeWidth) }
+                                        if (activeStrokePoints.size > 1 && pIdx == activePhysicalPage) {
+                                            drawStroke(activeStrokePoints, inkColor, 6f)
+                                        }
+                                    }
+
+                                    // Text callout notes on this physical page
+                                    val notes = remember(pIdx, strokeVersion) {
+                                        pageNotes[pIdx].orEmpty().toList()
+                                    }
+                                    notes.forEachIndexed { idx, note ->
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.92f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(top = (14 + idx * 42).dp, start = 14.dp)
+                                        ) {
+                                            Text(
+                                                text = note.text,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+
+                                    // Page number corner badge
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.80f),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(6.dp)
+                                    ) {
+                                        Text(
+                                            text = vPage.label,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Reset zoom pill when zoomed
+                    if (zoomScale > 1.08f) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .clickable {
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                }
+                        ) {
+                            Text(
+                                text = "${String.format(java.util.Locale.US, "%.1fx", zoomScale)} ✕",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+
+                    // Subtle status pill when chrome is hidden
+                    if (!chromeVisible && prefs.readerShowMiniStatusBar) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp)
+                        ) {
+                            Text(
+                                text = "${if (isUk) "Стор." else "Pg."} ${activeVPage?.label ?: (currentVirtualIdx + 1)} • ${currentVirtualIdx + 1}/$totalVirtual • $progressPct%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
             } else {
-                // ===== VISUAL SMART ADAPTIVE PDF VIEWER =====
+                // ===== PAGED SMART ADAPTIVE PDF VIEWER =====
                 val bmp = renderedBitmap
-                if (isBuildingLayout || (bmp == null && isRenderingPage)) {
+                if (bmp == null && isRenderingPage) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1263,7 +1633,7 @@ fun PdfViewerAnnotatorScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        currentVirtualIdx = bm.paragraphIndex.coerceIn(0, (totalVirtual - 1).coerceAtLeast(0))
+                                        jumpToVirtualPage(bm.paragraphIndex)
                                         showBookmarksSheet = false
                                     }
                             ) {
