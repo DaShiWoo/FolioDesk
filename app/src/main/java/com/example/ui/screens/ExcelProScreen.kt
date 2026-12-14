@@ -57,6 +57,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -161,6 +162,7 @@ fun SpreadsheetEditorScreen(
     val isPro = prefs.officeProMode
 
     var workbook by remember(doc.id) { mutableStateOf(WorkbookData(listOf(SheetData("Sheet1", List(8) { List(5) { "" } })))) }
+    var isLoading by remember(doc.id) { mutableStateOf(true) }
     var activeSheetIdx by remember(doc.id) { mutableIntStateOf(0) }
     var selectedRow by remember(doc.id) { mutableIntStateOf(0) }
     var selectedCol by remember(doc.id) { mutableIntStateOf(0) }
@@ -187,10 +189,14 @@ fun SpreadsheetEditorScreen(
     var showFilterDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(doc.id) {
+        isLoading = true
         workbook = viewModel.repository.loadWorkbook(doc)
         activeSheetIdx = 0
+        selectedRow = 0
+        selectedCol = 0
         undoStack.clear()
         redoStack.clear()
+        isLoading = false
     }
 
     val currentSheet = workbook.sheets.getOrElse(activeSheetIdx) { workbook.sheets.first() }
@@ -886,84 +892,78 @@ fun SpreadsheetEditorScreen(
             }
 
             // ===== INTERACTIVE SPREADSHEET GRID =====
-            val hScroll = rememberScrollState()
-            val vScroll = rememberScrollState()
-            val colCount = currentSheet.rows.maxOfOrNull { it.size } ?: 4
-            val cellWidth = viewport.scaledDp(if (isPro) 122f else 116f)
+            if (isLoading) {
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator()
+                        Text(
+                            text = if (isUk) "Завантаження таблиці..." else "Loading spreadsheet...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                val hScroll = rememberScrollState()
+                val colCount = currentSheet.rows.maxOfOrNull { it.size } ?: 4
+                val cellWidth = viewport.scaledDp(if (isPro) 122f else 116f)
+                val rowsToRender = remember(isPro, currentSheet.freezeHeaderRow, visibleRowIndices) {
+                    if (isPro && currentSheet.freezeHeaderRow) {
+                        visibleRowIndices.filter { it != 0 }
+                    } else {
+                        visibleRowIndices
+                    }
+                }
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .horizontalScroll(hScroll)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Column(modifier = Modifier.fillMaxHeight()) {
-                    // Column header row (pinned above vertical scroll!)
-                    Row {
-                        Box(
-                            modifier = Modifier
-                                .width(42.dp)
-                                .height(34.dp)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            contentAlignment = Alignment.Center
-                        ) { Text("#", style = MaterialTheme.typography.labelSmall) }
-                        for (c in 0 until colCount) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .horizontalScroll(hScroll)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Column(modifier = Modifier.fillMaxHeight()) {
+                        // Column header row (pinned above vertical scroll!)
+                        Row {
                             Box(
                                 modifier = Modifier
-                                    .width(cellWidth)
+                                    .width(42.dp)
                                     .height(34.dp)
-                                    .background(
-                                        if (c == selectedCol) MaterialTheme.colorScheme.primaryContainer
-                                        else MaterialTheme.colorScheme.surfaceContainerHigh
-                                    )
-                                    .clickable { selectedCol = c },
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                                 contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = OfficeDocumentEngine.colIndexToName(c),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
+                            ) { Text("#", style = MaterialTheme.typography.labelSmall) }
+                            for (c in 0 until colCount) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(cellWidth)
+                                        .height(34.dp)
+                                        .background(
+                                            if (c == selectedCol) MaterialTheme.colorScheme.primaryContainer
+                                            else MaterialTheme.colorScheme.surfaceContainerHigh
+                                        )
+                                        .clickable { selectedCol = c },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = OfficeDocumentEngine.colIndexToName(c),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    // Frozen Row 1 if freezeHeaderRow is enabled in Pro mode
-                    if (isPro && currentSheet.freezeHeaderRow && currentSheet.rows.isNotEmpty()) {
-                        SpreadsheetRowLine(
-                            rIdx = 0,
-                            row = currentSheet.rows[0],
-                            colCount = colCount,
-                            cellWidth = cellWidth,
-                            selectedRow = selectedRow,
-                            selectedCol = selectedCol,
-                            currentSheet = currentSheet,
-                            workbook = workbook,
-                            prefs = prefs,
-                            isPro = true,
-                            condColBounds = null,
-                            onSelect = { r, c -> selectedRow = r; selectedCol = c }
-                        )
-                        HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
-                    }
-
-                    // Vertically scrollable data rows
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .verticalScroll(vScroll)
-                    ) {
-                        val rowsToRender = if (isPro && currentSheet.freezeHeaderRow) {
-                            visibleRowIndices.filter { it != 0 }
-                        } else {
-                            visibleRowIndices
-                        }
-                        rowsToRender.forEach { rIdx ->
-                            val row = currentSheet.rows.getOrNull(rIdx) ?: return@forEach
+                        // Frozen Row 1 if freezeHeaderRow is enabled in Pro mode
+                        if (isPro && currentSheet.freezeHeaderRow && currentSheet.rows.isNotEmpty()) {
                             SpreadsheetRowLine(
-                                rIdx = rIdx,
-                                row = row,
+                                rIdx = 0,
+                                row = currentSheet.rows[0],
                                 colCount = colCount,
                                 cellWidth = cellWidth,
                                 selectedRow = selectedRow,
@@ -971,10 +971,34 @@ fun SpreadsheetEditorScreen(
                                 currentSheet = currentSheet,
                                 workbook = workbook,
                                 prefs = prefs,
-                                isPro = isPro,
-                                condColBounds = condColBounds,
+                                isPro = true,
+                                condColBounds = null,
                                 onSelect = { r, c -> selectedRow = r; selectedCol = c }
                             )
+                            HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                        }
+
+                        // Virtualized vertically scrollable data rows
+                        LazyColumn(modifier = Modifier.weight(1f)) {
+                            items(rowsToRender, key = { it }) { rIdx ->
+                                val row = currentSheet.rows.getOrNull(rIdx)
+                                if (row != null) {
+                                    SpreadsheetRowLine(
+                                        rIdx = rIdx,
+                                        row = row,
+                                        colCount = colCount,
+                                        cellWidth = cellWidth,
+                                        selectedRow = selectedRow,
+                                        selectedCol = selectedCol,
+                                        currentSheet = currentSheet,
+                                        workbook = workbook,
+                                        prefs = prefs,
+                                        isPro = isPro,
+                                        condColBounds = condColBounds,
+                                        onSelect = { r, c -> selectedRow = r; selectedCol = c }
+                                    )
+                                }
+                            }
                         }
                     }
                 }

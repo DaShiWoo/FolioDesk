@@ -70,6 +70,15 @@ interface FolioDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertScanReport(report: JunkScanReportEntity): Long
 
+    @Query("SELECT * FROM documents ORDER BY updatedAt DESC")
+    suspend fun getAllDocumentsOnce(): List<DocumentEntity>
+
+    @Query("SELECT * FROM reading_progress")
+    suspend fun getAllReadingProgressOnce(): List<ReadingProgressEntity>
+
+    @Query("SELECT * FROM bookmarks")
+    suspend fun getAllBookmarksOnce(): List<BookmarkNoteEntity>
+
     @Query("UPDATE junk_scan_reports SET aiAdvice = :advice WHERE id = :id")
     suspend fun updateScanReportAdvice(id: Long, advice: String)
 }

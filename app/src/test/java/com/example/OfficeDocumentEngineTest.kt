@@ -1,0 +1,348 @@
+package com.example
+
+import com.example.domain.DocumentFormat
+import com.example.engine.BlockKind
+import com.example.engine.ExcelProEngine
+import com.example.engine.OfficeDocumentEngine
+import com.example.engine.SheetData
+import com.example.engine.SlideThemePreset
+import com.example.engine.WorkbookData
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class OfficeDocumentEngineTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun buildZipBytes(entries: Map<String, ByteArray>): ByteArray {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            entries.forEach { (name, bytes) ->
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    @Test
+    fun `readDocx parses custom rels nested textboxes tables short text with images and skips fallback`() {
+        val fakePng = ByteArray(128).apply {
+            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A).copyInto(this)
+        }
+        val docxBytes = buildZipBytes(
+            mapOf(
+                "_rels/.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rIdMain" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/word/document2.xml"/>
+                    </Relationships>""".toByteArray(),
+                "word/_rels/document2.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../word/media/pic.png"/>
+                    </Relationships>""".toByteArray(),
+                "word/media/pic.png" to fakePng,
+                "word/document2.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                      <w:body>
+                        <w:p>
+                          <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+                          <w:r><w:t>Звіт компанії</w:t></w:r>
+                        </w:p>
+                        <w:p>
+                          <w:r><w:t>Короткий підпис</w:t></w:r>
+                          <w:r><w:drawing><a:blip r:embed="rIdImg1"/></w:drawing></w:r>
+                        </w:p>
+                        <mc:AlternateContent>
+                          <mc:Choice Requires="wps">
+                            <w:p><w:r><w:t>Основний вибір</w:t></w:r></w:p>
+                          </mc:Choice>
+                          <mc:Fallback>
+                            <w:p><w:r><w:t>FALLBACK_DUPLICATE</w:t></w:r></w:p>
+                          </mc:Fallback>
+                        </mc:AlternateContent>
+                        <w:p>
+                          <w:r><w:txbxContent><w:p><w:r><w:t>Текст у рамці</w:t></w:r></w:p></w:txbxContent></w:r>
+                        </w:p>
+                        <w:tbl>
+                          <w:tr>
+                            <w:tc><w:p><w:r><w:t>Показник</w:t></w:r></w:p></w:tc>
+                            <w:tc><w:p><w:r><w:t>Значення</w:t></w:r></w:p></w:tc>
+                          </w:tr>
+                          <w:tr>
+                            <w:tc><w:p><w:r><w:t>Дохід</w:t></w:r></w:p></w:tc>
+                            <w:tc><w:p><w:r><w:t>12000</w:t></w:r></w:p></w:tc>
+                          </w:tr>
+                        </w:tbl>
+                      </w:body>
+                    </w:document>""".toByteArray()
+            )
+        )
+
+        val mediaDir = tempFolder.newFolder("docx_media")
+        val blocks = OfficeDocumentEngine.readDocx(ByteArrayInputStream(docxBytes), mediaDir)
+        val combinedText = OfficeDocumentEngine.blocksToPlainText(blocks)
+
+        assertTrue(blocks.any { it.kind == BlockKind.H1 && it.text == "Звіт компанії" })
+        assertTrue("Short text alongside image must be preserved", combinedText.contains("Короткий підпис"))
+        assertTrue(combinedText.contains("Основний вибір"))
+        assertTrue(combinedText.contains("Текст у рамці"))
+        assertFalse("mc:Fallback duplicate text should be skipped", combinedText.contains("FALLBACK_DUPLICATE"))
+        assertTrue(blocks.any { it.kind == BlockKind.IMAGE && File(it.imagePath).exists() })
+        val tableBlock = blocks.firstOrNull { it.kind == BlockKind.TABLE }
+        assertNotNull(tableBlock)
+        assertEquals(listOf(listOf("Показник", "Значення"), listOf("Дохід", "12000")), tableBlock!!.tableRows)
+    }
+
+    @Test
+    fun `readPptx preserves presentation slide order filters chrome extracts tables and dark bg`() {
+        val fakePng = ByteArray(128).apply {
+            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A).copyInto(this)
+        }
+        val pptxBytes = buildZipBytes(
+            mapOf<String, ByteArray>(
+                "ppt/presentation.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                    xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                      <p:sldIdLst>
+                        <p:sldId id="256" r:id="rIdFirst"/>
+                        <p:sldId id="257" r:id="rIdSecond"/>
+                      </p:sldIdLst>
+                    </p:presentation>""".toByteArray(),
+                "ppt/_rels/presentation.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rIdFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide2.xml"/>
+                      <Relationship Id="rIdSecond" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+                    </Relationships>""".toByteArray(),
+                "ppt/slides/_rels/slide2.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/chart.png"/>
+                    </Relationships>""".toByteArray(),
+                "ppt/media/chart.png" to fakePng,
+                "ppt/slides/slide2.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                      <p:cSld>
+                        <p:bg><p:bgPr><a:solidFill><a:srgbClr val="182C25"/></a:solidFill></p:bgPr></p:bg>
+                        <p:spTree>
+                          <p:sp>
+                            <p:nvSpPr><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+                            <p:txBody><a:p><a:r><a:t>Презентація Q4</a:t></a:r></a:p></p:txBody>
+                          </p:sp>
+                          <p:sp>
+                            <p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+                            <p:txBody>
+                              <a:p><a:r><a:t>Ріст продажів +32%</a:t></a:r></a:p>
+                              <a:p><a:r><a:t>Нові регіони</a:t></a:r></a:p>
+                            </p:txBody>
+                          </p:sp>
+                          <p:sp>
+                            <p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+                            <p:txBody><a:p><a:r><a:t>99</a:t></a:r></a:p></p:txBody>
+                          </p:sp>
+                          <p:graphicFrame>
+                            <a:graphic><a:graphicData>
+                              <a:tbl>
+                                <a:tr>
+                                  <a:tc><a:txBody><a:p><a:r><a:t>Продукт</a:t></a:r></a:p></a:txBody></a:tc>
+                                  <a:tc><a:txBody><a:p><a:r><a:t>Дохід</a:t></a:r></a:p></a:txBody></a:tc>
+                                </a:tr>
+                              </a:tbl>
+                            </a:graphicData></a:graphic>
+                          </p:graphicFrame>
+                          <p:pic><p:blipFill><a:blip r:embed="rIdImg"/></p:blipFill></p:pic>
+                        </p:spTree>
+                      </p:cSld>
+                    </p:sld>""".toByteArray(),
+                "ppt/slides/slide1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                           xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+                      <p:cSld><p:spTree>
+                        <p:sp>
+                          <p:txBody>
+                            <a:p><a:r><a:t>Другий слайд</a:t></a:r></a:p>
+                            <a:p><a:r><a:t>Деталі проєкту</a:t></a:r></a:p>
+                          </p:txBody>
+                        </p:sp>
+                        <mc:AlternateContent>
+                          <mc:Fallback>
+                            <p:sp><p:txBody><a:p><a:r><a:t>OLD_FALLBACK_SLIDE_TEXT</a:t></a:r></a:p></p:txBody></p:sp>
+                          </mc:Fallback>
+                        </mc:AlternateContent>
+                      </p:spTree></p:cSld>
+                    </p:sld>""".toByteArray()
+            )
+        )
+
+        val mediaDir = tempFolder.newFolder("pptx_media")
+        val deck = OfficeDocumentEngine.readPptx(ByteArrayInputStream(pptxBytes), mediaDir)
+
+        assertEquals(2, deck.slides.size)
+        val first = deck.slides[0]
+        assertEquals("Презентація Q4", first.title)
+        assertTrue(first.body.contains("Ріст продажів +32%"))
+        assertTrue(first.body.contains("Продукт | Дохід"))
+        assertFalse("Slide number placeholder should be filtered", first.body.contains("99"))
+        assertTrue(File(first.imagePath).exists())
+        assertEquals(SlideThemePreset.FOREST, first.themePreset)
+
+        val second = deck.slides[1]
+        assertEquals("Другий слайд", second.title)
+        assertTrue(second.body.contains("Деталі проєкту"))
+        assertFalse(second.body.contains("OLD_FALLBACK_SLIDE_TEXT"))
+    }
+
+    @Test
+    fun `readXlsx handles Google Sheets shared formulas unsupported functions phonetics and trailing empty rows`() {
+        val xlsxBytes = buildZipBytes(
+            mapOf(
+                "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                      <sheets><sheet name="Фінанси" sheetId="1" r:id="rIdSheet1"/></sheets>
+                    </workbook>""".toByteArray(),
+                "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rIdSheet1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet_main.xml"/>
+                    </Relationships>""".toByteArray(),
+                "xl/sharedStrings.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
+                      <si><t>Дохід</t><rPh sb="0" eb="1"><t>IGNORED_PHONETIC</t></rPh></si>
+                      <si><r><t>Витрати</t></r></si>
+                    </sst>""".toByteArray(),
+                "xl/worksheets/sheet_main.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                      <sheetData>
+                        <row r="1">
+                          <c t="s"><v>0</v></c>
+                          <c t="s"><v>1</v></c>
+                        </row>
+                        <row r="2">
+                          <c><v>500</v></c>
+                          <c><v>120</v></c>
+                          <c r="C2"><f t="shared" si="0"/><v>420</v></c>
+                          <c r="D2"><f>GOOGLEFINANCE("NASDAQ:GOOG")</f><v>185.5</v></c>
+                          <c r="E2"><f>SUM(A2,B2)</f><v>620</v></c>
+                          <c r="F2" t="b"><v>1</v></c>
+                        </row>
+                        <row r="2000">
+                          <c r="A2000" s="1"/>
+                        </row>
+                      </sheetData>
+                    </worksheet>""".toByteArray()
+            )
+        )
+
+        val wb = OfficeDocumentEngine.readXlsx(ByteArrayInputStream(xlsxBytes))
+        assertEquals(1, wb.sheets.size)
+        val sheet = wb.sheets[0]
+        assertEquals("Фінанси", sheet.name)
+        assertTrue("Trailing styled empty rows should be trimmed", sheet.rows.size < 20)
+        assertEquals("Дохід", sheet.rows[0][0])
+        assertFalse(sheet.rows[0][0].contains("IGNORED_PHONETIC"))
+        assertEquals("Витрати", sheet.rows[0][1])
+        assertEquals("500", sheet.rows[1][0])
+        assertEquals("120", sheet.rows[1][1])
+        assertEquals("420", sheet.rows[1][2]) // shared formula slave falls back to cached <v>
+        assertEquals("185.5", sheet.rows[1][3]) // unsupported GOOGLEFINANCE falls back to cached <v>
+        assertEquals("=SUM(A2,B2)", sheet.rows[1][4]) // supported formula stays editable
+        assertEquals("TRUE", sheet.rows[1][5])
+        assertEquals("620", ExcelProEngine.evaluateCell(sheet.rows[1][4], sheet, wb))
+    }
+
+    @Test
+    fun `readOds and writeOds handle OpenDocument Spreadsheets and repeated cells`() {
+        val odsBytes = buildZipBytes(
+            mapOf(
+                "mimetype" to "application/vnd.oasis.opendocument.spreadsheet".toByteArray(),
+                "content.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                                             xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+                                             xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+                      <office:body><office:spreadsheet>
+                        <table:table table:name="Google Export">
+                          <table:table-row>
+                            <table:table-cell office:value-type="string"><text:p>Категорія</text:p></table:table-cell>
+                            <table:table-cell office:value-type="string"><text:p>Сума</text:p></table:table-cell>
+                          </table:table-row>
+                          <table:table-row>
+                            <table:table-cell table:number-columns-repeated="2" office:value-type="float" office:value="150"><text:p>150</text:p></table:table-cell>
+                            <table:table-cell table:formula="of:=SUM([.A2:.B2])" office:value-type="float" office:value="300"><text:p>300</text:p></table:table-cell>
+                          </table:table-row>
+                        </table:table>
+                      </office:spreadsheet></office:body>
+                    </office:document-content>""".toByteArray()
+            )
+        )
+
+        val wb = OfficeDocumentEngine.readOds(ByteArrayInputStream(odsBytes))
+        assertEquals("Google Export", wb.sheets.first().name)
+        assertEquals("Категорія", wb.sheets.first().rows[0][0])
+        assertEquals("150", wb.sheets.first().rows[1][0])
+        assertEquals("150", wb.sheets.first().rows[1][1])
+        assertEquals("=SUM(A2:B2)", wb.sheets.first().rows[1][2])
+
+        val outBaos = ByteArrayOutputStream()
+        OfficeDocumentEngine.writeOds(
+            WorkbookData(listOf(SheetData("Saved", listOf(listOf("Item", "Val"), listOf("A", "10"))))),
+            outBaos
+        )
+        val roundTrip = OfficeDocumentEngine.readOds(ByteArrayInputStream(outBaos.toByteArray()))
+        assertEquals("Saved", roundTrip.sheets.first().name)
+        assertEquals("Item", roundTrip.sheets.first().rows[0][0])
+        assertEquals("10", roundTrip.sheets.first().rows[1][1])
+    }
+
+    @Test
+    fun `detectFormatFromFileContent identifies extensionless OOXML ODS and PDF files`() {
+        val dir = tempFolder.newFolder("sig_detect")
+
+        val xlsxNoExt = File(dir, "google_sheet_export")
+        xlsxNoExt.writeBytes(buildZipBytes(mapOf("xl/workbook.xml" to "<workbook/>".toByteArray())))
+        assertEquals(DocumentFormat.XLSX, OfficeDocumentEngine.detectFormatFromFileContent(xlsxNoExt))
+
+        val docxNoExt = File(dir, "word_export")
+        docxNoExt.writeBytes(buildZipBytes(mapOf("word/document.xml" to "<w:document/>".toByteArray())))
+        assertEquals(DocumentFormat.DOCX, OfficeDocumentEngine.detectFormatFromFileContent(docxNoExt))
+
+        val pptxNoExt = File(dir, "slides_export")
+        pptxNoExt.writeBytes(buildZipBytes(mapOf("ppt/presentation.xml" to "<p:presentation/>".toByteArray())))
+        assertEquals(DocumentFormat.PPTX, OfficeDocumentEngine.detectFormatFromFileContent(pptxNoExt))
+
+        val odsNoExt = File(dir, "ods_export")
+        odsNoExt.writeBytes(
+            buildZipBytes(
+                mapOf(
+                    "mimetype" to "application/vnd.oasis.opendocument.spreadsheet".toByteArray(),
+                    "content.xml" to "<office:document-content/>".toByteArray()
+                )
+            )
+        )
+        assertEquals(DocumentFormat.ODS, OfficeDocumentEngine.detectFormatFromFileContent(odsNoExt))
+
+        val pdfNoExt = File(dir, "pdf_export")
+        pdfNoExt.writeBytes("%PDF-1.7\n".toByteArray())
+        assertEquals(DocumentFormat.PDF, OfficeDocumentEngine.detectFormatFromFileContent(pdfNoExt))
+    }
+}

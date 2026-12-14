@@ -49,11 +49,20 @@
                 <data android:mimeType="application/vnd.oasis.opendocument.text" />
                 <data android:mimeType="application/vnd.ms-excel" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
+                <data android:mimeType="application/vnd.oasis.opendocument.spreadsheet" />
                 <data android:mimeType="application/vnd.ms-powerpoint" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" />
+                <data android:mimeType="application/vnd.google-apps.spreadsheet" />
+                <data android:mimeType="application/vnd.google-apps.document" />
+                <data android:mimeType="application/vnd.google-apps.presentation" />
                 <data android:mimeType="application/epub+zip" />
                 <data android:mimeType="application/x-fictionbook+xml" />
                 <data android:mimeType="application/fb2+xml" />
+                <data android:mimeType="application/x-mobipocket-ebook" />
+                <data android:mimeType="image/vnd.djvu" />
+                <data android:mimeType="image/x-djvu" />
+                <data android:mimeType="application/vnd.comicbook+zip" />
+                <data android:mimeType="application/x-cbz" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
 
@@ -72,13 +81,24 @@
                 <data android:pathPattern=".*\\.pdf" />
                 <data android:pathPattern=".*\\.txt" />
                 <data android:pathPattern=".*\\.docx" />
+                <data android:pathPattern=".*\\.doc" />
                 <data android:pathPattern=".*\\.odt" />
                 <data android:pathPattern=".*\\.rtf" />
                 <data android:pathPattern=".*\\.xlsx" />
+                <data android:pathPattern=".*\\.xls" />
+                <data android:pathPattern=".*\\.ods" />
                 <data android:pathPattern=".*\\.csv" />
                 <data android:pathPattern=".*\\.pptx" />
+                <data android:pathPattern=".*\\.ppt" />
                 <data android:pathPattern=".*\\.epub" />
                 <data android:pathPattern=".*\\.fb2" />
+                <data android:pathPattern=".*\\.mobi" />
+                <data android:pathPattern=".*\\.prc" />
+                <data android:pathPattern=".*\\.azw" />
+                <data android:pathPattern=".*\\.azw3" />
+                <data android:pathPattern=".*\\.djvu" />
+                <data android:pathPattern=".*\\.djv" />
+                <data android:pathPattern=".*\\.cbz" />
                 <data android:pathPattern=".*\\.json" />
                 <data android:pathPattern=".*\\.xml" />
                 <data android:pathPattern=".*\\.yaml" />
@@ -104,10 +124,19 @@
                 <data android:mimeType="application/json" />
                 <data android:mimeType="application/xml" />
                 <data android:mimeType="application/epub+zip" />
+                <data android:mimeType="application/x-mobipocket-ebook" />
+                <data android:mimeType="image/vnd.djvu" />
+                <data android:mimeType="application/vnd.comicbook+zip" />
                 <data android:mimeType="application/msword" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+                <data android:mimeType="application/vnd.ms-excel" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
+                <data android:mimeType="application/vnd.oasis.opendocument.spreadsheet" />
+                <data android:mimeType="application/vnd.ms-powerpoint" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" />
+                <data android:mimeType="application/vnd.google-apps.spreadsheet" />
+                <data android:mimeType="application/vnd.google-apps.document" />
+                <data android:mimeType="application/vnd.google-apps.presentation" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>

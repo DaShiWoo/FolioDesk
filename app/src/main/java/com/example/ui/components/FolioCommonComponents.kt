@@ -67,12 +67,12 @@ fun formatBadgeColor(format: DocumentFormat): Color {
     val ext = LocalFolioColors.current
     return when (format) {
         DocumentFormat.PDF -> ext.badgePdf
-        DocumentFormat.DOCX, DocumentFormat.ODT, DocumentFormat.RTF -> ext.badgeWord
-        DocumentFormat.XLSX, DocumentFormat.CSV -> ext.badgeSheet
-        DocumentFormat.PPTX -> ext.badgeSlides
+        DocumentFormat.DOCX, DocumentFormat.DOC, DocumentFormat.ODT, DocumentFormat.RTF -> ext.badgeWord
+        DocumentFormat.XLSX, DocumentFormat.XLS, DocumentFormat.ODS, DocumentFormat.CSV -> ext.badgeSheet
+        DocumentFormat.PPTX, DocumentFormat.PPT -> ext.badgeSlides
         DocumentFormat.MARKDOWN -> ext.badgeMarkdown
         DocumentFormat.JSON, DocumentFormat.XML, DocumentFormat.YAML, DocumentFormat.HTML, DocumentFormat.CODE -> ext.badgeCode
-        DocumentFormat.EPUB, DocumentFormat.FB2 -> ext.badgeBook
+        DocumentFormat.EPUB, DocumentFormat.FB2, DocumentFormat.MOBI, DocumentFormat.DJVU, DocumentFormat.CBZ -> ext.badgeBook
         DocumentFormat.TXT -> MaterialTheme.colorScheme.secondary
     }
 }
@@ -95,7 +95,9 @@ fun FormatBadge(
             text = overrideLabel ?: format.badgeLabel,
             style = MaterialTheme.typography.labelSmall,
             color = bg,
-            fontWeight = FontWeight.Bold
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -132,7 +134,7 @@ fun ThemeSegmentedRow(
                 )
             ) {
                 Row(
-                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
@@ -142,11 +144,14 @@ fun ThemeSegmentedRow(
                         modifier = Modifier.size(16.dp),
                         tint = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(5.dp))
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
                 }
             }
@@ -383,17 +388,22 @@ fun TypographyAndThemeSheet(
             if (!isCodeContext && (customFonts.isNotEmpty() || onRequestImportFont != null)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = if (isUk) "Ваші шрифти (.ttf / .otf)" else "Your Imported Fonts (.ttf / .otf)",
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
                     )
                     if (onRequestImportFont != null) {
                         TextButton(onClick = onRequestImportFont) {
-                            Text(if (isUk) "+ Імпорт шрифту" else "+ Import Font")
+                            Text(
+                                text = if (isUk) "+ Імпорт" else "+ Import",
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }

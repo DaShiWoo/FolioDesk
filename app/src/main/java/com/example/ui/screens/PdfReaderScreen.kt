@@ -41,6 +41,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.NavigateBefore
@@ -49,14 +50,20 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.FontDownload
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.RemoveRedEye
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -104,8 +111,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -116,6 +125,7 @@ import com.example.data.local.DocumentEntity
 import com.example.data.preferences.UserPreferences
 import com.example.engine.DocumentFontManager
 import com.example.engine.PdfLayoutMode
+import com.example.engine.PdfSearchMatch
 import com.example.engine.PdfSmartEngine
 import com.example.engine.PdfVirtualPage
 import com.example.ui.components.DocAiModalSheet
@@ -182,11 +192,20 @@ fun PdfViewerAnnotatorScreen(
     var renderedBitmap by remember(doc.id) { mutableStateOf<Bitmap?>(null) }
     var isRenderingPage by remember(doc.id) { mutableStateOf(false) }
 
-    // Offline reflow paragraphs + on-demand Gemini Lite OCR reflow per physical page
+    // Offline per-page text, reflow paragraphs + on-demand Gemini Lite OCR reflow per physical page
+    var pageTexts by remember(doc.id) { mutableStateOf<List<String>>(emptyList()) }
     var reflowParagraphs by remember(doc.id) { mutableStateOf<List<String>>(emptyList()) }
     var extractedTextForAi by remember(doc.id) { mutableStateOf("") }
     val ocrReflowCache = remember(doc.id) { mutableStateMapOf<Int, List<String>>() }
     var isRunningOcrReflow by remember { mutableStateOf(false) }
+
+    // Full-text Search & Selectable Page Text / Quote Copying state
+    var showSearchBar by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var activeSearchResultIdx by remember { mutableIntStateOf(0) }
+    var showPageTextSheet by remember { mutableStateOf(false) }
+    var quoteBookmarkInput by remember { mutableStateOf("") }
+    val clipboardManager = LocalClipboardManager.current
 
     var chromeVisible by remember { mutableStateOf(true) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
@@ -268,11 +287,20 @@ fun PdfViewerAnnotatorScreen(
         }
     }
 
-    // Extract offline reflow text + AI text in background
-    LaunchedEffect(doc.id) {
+    // Extract per-page searchable text + offline reflow paragraphs + AI text in background
+    LaunchedEffect(doc.id, physicalPageCount) {
         withContext(Dispatchers.IO) {
             val file = File(doc.localPath)
-            val paragraphs = PdfSmartEngine.extractReflowTextParagraphs(file)
+            val extractedPerPage = PdfSmartEngine.extractPageTexts(file, expectedPageCount = physicalPageCount)
+            pageTexts = extractedPerPage
+            val combined = extractedPerPage.filter { it.isNotBlank() }.joinToString("\n\n")
+            val paragraphs = if (combined.isNotBlank()) {
+                combined.split(Regex("\\n\\s*\\n"))
+                    .map { it.replace("\n", " ").trim() }
+                    .filter { it.length >= 2 }
+            } else {
+                PdfSmartEngine.extractReflowTextParagraphs(file)
+            }
             reflowParagraphs = paragraphs
             extractedTextForAi = if (paragraphs.isNotEmpty()) {
                 paragraphs.joinToString("\n\n")
@@ -280,6 +308,13 @@ fun PdfViewerAnnotatorScreen(
                 viewModel.repository.extractPlainTextForAi(doc)
             }
         }
+    }
+
+    val searchMatches: List<PdfSearchMatch> = remember(searchQuery, pageTexts, virtualPages) {
+        PdfSmartEngine.searchInPdfPages(pageTexts, virtualPages, searchQuery)
+    }
+    LaunchedEffect(searchMatches) {
+        activeSearchResultIdx = 0
     }
 
     // Rebuild virtual page map whenever layout mode changes (remembering current physical page!)
@@ -454,6 +489,16 @@ fun PdfViewerAnnotatorScreen(
                         },
                         actions = {
                             IconButton(
+                                onClick = { showSearchBar = !showSearchBar },
+                                modifier = Modifier.testTag("pdf_search_toggle_btn")
+                            ) {
+                                Icon(
+                                    Icons.Filled.Search,
+                                    contentDescription = if (isUk) "Пошук у PDF" else "Search PDF",
+                                    tint = if (showSearchBar) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            IconButton(
                                 onClick = {
                                     val label = activeVPage?.label ?: "${currentVirtualIdx + 1}"
                                     viewModel.addBookmark(
@@ -490,6 +535,134 @@ fun PdfViewerAnnotatorScreen(
                             }
                         }
                     )
+
+                    // Expandable Full-Text Search Bar inside PDF
+                    AnimatedVisibility(visible = showSearchBar) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            tonalElevation = 2.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = searchQuery,
+                                        onValueChange = { searchQuery = it },
+                                        placeholder = {
+                                            Text(
+                                                if (isUk) "Пошук тексту в PDF..." else "Search text in PDF...",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        singleLine = true,
+                                        leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
+                                        trailingIcon = {
+                                            if (searchQuery.isNotEmpty()) {
+                                                IconButton(onClick = { searchQuery = "" }) {
+                                                    Icon(Icons.Filled.Close, if (isUk) "Очистити" else "Clear", Modifier.size(18.dp))
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("pdf_search_input")
+                                    )
+                                    if (searchMatches.isNotEmpty()) {
+                                        Text(
+                                            text = "${activeSearchResultIdx + 1}/${searchMatches.size}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                val prev = if (activeSearchResultIdx > 0) activeSearchResultIdx - 1 else searchMatches.lastIndex
+                                                activeSearchResultIdx = prev
+                                                currentVirtualIdx = searchMatches[prev].virtualPageIndex.coerceIn(0, (totalVirtual - 1).coerceAtLeast(0))
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.KeyboardArrowUp, if (isUk) "Попередній" else "Previous match")
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                val next = (activeSearchResultIdx + 1) % searchMatches.size
+                                                activeSearchResultIdx = next
+                                                currentVirtualIdx = searchMatches[next].virtualPageIndex.coerceIn(0, (totalVirtual - 1).coerceAtLeast(0))
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.KeyboardArrowDown, if (isUk) "Наступний" else "Next match")
+                                        }
+                                    }
+                                    IconButton(onClick = { showSearchBar = false }) {
+                                        Icon(Icons.Filled.Close, strings.cancel)
+                                    }
+                                }
+
+                                if (searchQuery.trim().length >= 2) {
+                                    if (searchMatches.isEmpty()) {
+                                        Text(
+                                            text = if (pageTexts.all { it.isBlank() }) {
+                                                if (isUk) "У цьому PDF немає текстового шару (скан). Використайте OCR у вікні «Текст / Цитата»."
+                                                else "No selectable text layer detected (scanned PDF). Use OCR in Page Text sheet."
+                                            } else {
+                                                if (isUk) "Збігів не знайдено" else "No matches found"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else {
+                                        LazyRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            itemsIndexed(searchMatches.take(20)) { idx, hit ->
+                                                val isActive = idx == activeSearchResultIdx
+                                                Surface(
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (isActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                                    ),
+                                                    modifier = Modifier
+                                                        .width(230.dp)
+                                                        .clickable {
+                                                            activeSearchResultIdx = idx
+                                                            currentVirtualIdx = hit.virtualPageIndex.coerceIn(0, (totalVirtual - 1).coerceAtLeast(0))
+                                                        }
+                                                ) {
+                                                    Column(modifier = Modifier.padding(8.dp)) {
+                                                        Text(
+                                                            text = if (isUk) "Стор. ${hit.pageLabel} (${hit.matchCountOnPage})"
+                                                            else "Page ${hit.pageLabel} (${hit.matchCountOnPage})",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                        Text(
+                                                            text = hit.snippet,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     // Smart Adaptive Mobile PDF Mode Strip (Auto, 1-page, 2-up LTR/RTL, 2x2 Grid, Reflow Text, Auto-Crop)
                     Surface(
@@ -593,9 +766,25 @@ fun PdfViewerAnnotatorScreen(
                                 if (layoutMode != PdfLayoutMode.REFLOW_TEXT) {
                                     item {
                                         FilterChip(
+                                            selected = showPageTextSheet,
+                                            onClick = { showPageTextSheet = true },
+                                            label = {
+                                                Text(
+                                                    if (isUk) "Текст / Цитата" else "Select Text",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            },
+                                            leadingIcon = { Icon(Icons.Filled.TextFields, null, Modifier.size(15.dp)) },
+                                            modifier = Modifier.testTag("pdf_select_text_chip")
+                                        )
+                                    }
+                                    item {
+                                        FilterChip(
                                             selected = drawMode,
                                             onClick = { drawMode = !drawMode },
-                                            label = { Text(strings.pdfDrawMode, style = MaterialTheme.typography.labelSmall) },
+                                            label = { Text(strings.pdfDrawMode, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) },
                                             leadingIcon = { Icon(Icons.Filled.Draw, null, Modifier.size(15.dp)) }
                                         )
                                     }
@@ -603,7 +792,7 @@ fun PdfViewerAnnotatorScreen(
                                         FilterChip(
                                             selected = false,
                                             onClick = { showAddNoteDialog = true },
-                                            label = { Text(strings.pdfTextNote, style = MaterialTheme.typography.labelSmall) },
+                                            label = { Text(strings.pdfTextNote, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) },
                                             leadingIcon = { Icon(Icons.Filled.NoteAdd, null, Modifier.size(15.dp)) }
                                         )
                                     }
@@ -616,7 +805,7 @@ fun PdfViewerAnnotatorScreen(
                                         FilterChip(
                                             selected = eyeFilterMode != 0,
                                             onClick = { eyeFilterMode = (eyeFilterMode + 1) % 3 },
-                                            label = { Text(filterName, style = MaterialTheme.typography.labelSmall) },
+                                            label = { Text(filterName, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) },
                                             leadingIcon = { Icon(Icons.Filled.RemoveRedEye, null, Modifier.size(15.dp)) }
                                         )
                                     }
@@ -777,18 +966,20 @@ fun PdfViewerAnnotatorScreen(
 
                     itemsIndexed(displayParagraphs) { _, para ->
                         val bodyText = if (prefs.readerParagraphIndent && para.length > 40) "\u3000\u3000$para" else para
-                        Text(
-                            text = bodyText,
-                            fontFamily = activeReflowFontFamily,
-                            fontSize = prefs.fontSizeSp.sp,
-                            lineHeight = (prefs.fontSizeSp * prefs.lineHeightMultiplier).sp,
-                            fontWeight = if (prefs.readerBoldText) FontWeight.Medium else FontWeight.Normal,
-                            textAlign = if (prefs.textAlignJustify) TextAlign.Justify else TextAlign.Start,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { chromeVisible = !chromeVisible }
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = bodyText,
+                                fontFamily = activeReflowFontFamily,
+                                fontSize = prefs.fontSizeSp.sp,
+                                lineHeight = (prefs.fontSizeSp * prefs.lineHeightMultiplier).sp,
+                                fontWeight = if (prefs.readerBoldText) FontWeight.Medium else FontWeight.Normal,
+                                textAlign = if (prefs.textAlignJustify) TextAlign.Justify else TextAlign.Start,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { chromeVisible = !chromeVisible }
+                            )
+                        }
                     }
                 }
             } else {
@@ -1125,6 +1316,173 @@ fun PdfViewerAnnotatorScreen(
             onMiniStatusBarChange = { viewModel.setReaderShowMiniStatusBar(it) },
             onDismiss = { showFontSheet = false }
         )
+    }
+
+    if (showPageTextSheet) {
+        val ocrPageText = ocrReflowCache[activePhysicalPage]?.joinToString("\n\n").orEmpty()
+        val nativePageText = pageTexts.getOrNull(activePhysicalPage).orEmpty()
+        val displayPageText = ocrPageText.ifBlank { nativePageText }
+        val pageLabel = activeVPage?.label ?: "${activePhysicalPage + 1}"
+
+        ModalBottomSheet(
+            onDismissRequest = { showPageTextSheet = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isUk) "Текст сторінки $pageLabel" else "Page $pageLabel Selectable Text",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (displayPageText.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(displayPageText))
+                                viewModel.postMessage(if (isUk) "Текст сторінки скопійовано" else "Page text copied")
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Filled.ContentCopy, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isUk) "Копіювати" else "Copy All", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+
+                Text(
+                    text = if (isUk) "Утримуйте слово, щоб виділити фрагмент та скопіювати цитату."
+                    else "Long-press any word below to select and copy a quote.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                if (displayPageText.isBlank()) {
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = if (isUk) "На цій сторінці немає текстового шару (схоже на скан). Розпізнайте текст через Gemini Lite:"
+                                else "No embedded text layer found on this page (likely a scan). Run Gemini Lite OCR:",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Button(
+                                enabled = !isRunningOcrReflow && renderedBitmap != null,
+                                onClick = {
+                                    val bmp = renderedBitmap ?: return@Button
+                                    isRunningOcrReflow = true
+                                    scope.launch {
+                                        val res = viewModel.extractPdfPageReflowWithGemini(bmp, isUk)
+                                        res.onSuccess { text ->
+                                            val paras = text.split(Regex("\\n\\s*\\n")).map { it.trim() }.filter { it.isNotBlank() }
+                                            if (paras.isNotEmpty()) {
+                                                ocrReflowCache[activePhysicalPage] = paras
+                                            } else {
+                                                viewModel.postMessage(if (isUk) "Текст не розпізнано" else "No text detected")
+                                            }
+                                        }.onFailure { err ->
+                                            viewModel.postMessage(err.localizedMessage ?: "OCR failed")
+                                        }
+                                        isRunningOcrReflow = false
+                                    }
+                                }
+                            ) {
+                                if (isRunningOcrReflow) {
+                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                } else {
+                                    Icon(Icons.Filled.AutoAwesome, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text(if (isUk) "Розпізнати текст (OCR)" else "Run Page OCR")
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(230.dp)
+                    ) {
+                        LazyColumn(
+                            contentPadding = PaddingValues(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            item {
+                                SelectionContainer {
+                                    Text(
+                                        text = displayPageText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        lineHeight = 22.sp,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = quoteBookmarkInput,
+                            onValueChange = { quoteBookmarkInput = it },
+                            placeholder = {
+                                Text(
+                                    if (isUk) "Вставте цитату для закладки (або порожньо)" else "Paste quote to bookmark (optional)",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                val snippet = quoteBookmarkInput.trim().ifBlank { displayPageText.take(180) }
+                                viewModel.addBookmark(
+                                    docId = doc.id,
+                                    chapterTitle = if (isUk) "PDF Стор. $pageLabel" else "PDF Page $pageLabel",
+                                    paragraphIndex = currentVirtualIdx,
+                                    quoteSnippet = snippet,
+                                    noteText = "",
+                                    highlightTag = "yellow"
+                                )
+                                quoteBookmarkInput = ""
+                                viewModel.postMessage(if (isUk) "Цитату збережено у закладки" else "Quote saved to bookmarks")
+                                showPageTextSheet = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Filled.BookmarkAdd, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (isUk) "Цитата" else "Save", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (showAiSheet) {

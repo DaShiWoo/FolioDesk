@@ -200,13 +200,13 @@ fun main() {
                 snippet = content.take(160)
                 codeLang = CodeLanguage.KOTLIN
             }
-            DocumentFormat.DOCX -> {
+            DocumentFormat.DOCX, DocumentFormat.DOC -> {
                 val blocks = listOf(
                     RichBlock(kind = BlockKind.H1, text = sanitized.substringBeforeLast('.')),
                     RichBlock(
                         kind = BlockKind.PARAGRAPH,
-                        text = if (isUk) "Почніть редагувати документ Word (.docx). Підтримуються заголовки, списки, стилі тексту та експорт у PDF."
-                        else "Start editing your Word (.docx) document. Headings, checklists, text styling, and PDF export are supported offline."
+                        text = if (isUk) "Почніть редагувати документ Word (.docx). Підтримуються заголовки, таблиці, зображення, списки, стилі тексту та експорт у PDF."
+                        else "Start editing your Word (.docx) document. Headings, tables, images, checklists, text styling, and PDF export are supported offline."
                     )
                 )
                 targetFile.outputStream().use { OfficeDocumentEngine.writeDocx(blocks, it) }
@@ -228,7 +228,7 @@ fun main() {
                 targetFile.writeText(OfficeDocumentEngine.writeRtf(blocks))
                 snippet = sanitized
             }
-            DocumentFormat.XLSX -> {
+            DocumentFormat.XLSX, DocumentFormat.XLS, DocumentFormat.ODS -> {
                 val wb = WorkbookData(
                     listOf(
                         SheetData(
@@ -244,8 +244,11 @@ fun main() {
                         )
                     )
                 )
-                targetFile.outputStream().use { OfficeDocumentEngine.writeXlsx(wb, it) }
-                snippet = "XLSX • =SUM(D2:D3)"
+                targetFile.outputStream().use {
+                    if (format == DocumentFormat.ODS) OfficeDocumentEngine.writeOds(wb, it)
+                    else OfficeDocumentEngine.writeXlsx(wb, it)
+                }
+                snippet = "${format.badgeLabel} • =SUM(D2:D3)"
             }
             DocumentFormat.CSV -> {
                 val csv = if (isUk) {
@@ -256,7 +259,7 @@ fun main() {
                 targetFile.writeText(csv)
                 snippet = csv.take(120)
             }
-            DocumentFormat.PPTX -> {
+            DocumentFormat.PPTX, DocumentFormat.PPT -> {
                 val deck = SlideDeckData(
                     listOf(
                         SlideItem(
@@ -279,8 +282,8 @@ fun main() {
                 EbookAndPdfEngine.exportTextToPdfFile(sanitized.substringBeforeLast('.'), body, targetFile)
                 snippet = body.take(120)
             }
-            DocumentFormat.EPUB, DocumentFormat.FB2, DocumentFormat.TXT -> {
-                val txt = if (isUk) "${sanitized.substringBeforeLast('.')}\n\n" else "${sanitized.substringBeforeLast('.')}\n\n"
+            DocumentFormat.EPUB, DocumentFormat.FB2, DocumentFormat.MOBI, DocumentFormat.DJVU, DocumentFormat.CBZ, DocumentFormat.TXT -> {
+                val txt = "${sanitized.substringBeforeLast('.')}\n\n"
                 targetFile.writeText(txt)
                 snippet = txt.trim()
             }
@@ -308,22 +311,15 @@ fun main() {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             }
-            val displayName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}.txt"
+            val rawDisplayName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}"
             val id = UUID.randomUUID().toString()
-            val safeName = displayName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            val safeName = rawDisplayName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
             val localFile = File(workspaceDir, "${id}_$safeName")
 
-            val inputStream = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-                File(uri.path!!).inputStream()
-            } else {
-                context.contentResolver.openInputStream(uri)
-            }
-            inputStream?.use { input ->
-                localFile.outputStream().use { output -> input.copyTo(output) }
-            } ?: error("Cannot open selected file")
+            val effectiveMime = copyUriContentWithVirtualFallback(uri, localFile)
 
             val headText = runCatching {
-                if (localFile.length() < 2_000_000L) {
+                if (localFile.length() in 1L..2_000_000L) {
                     val buf = ByteArray(2048)
                     val count = localFile.inputStream().use { it.read(buf) }
                     if (count > 0) {
@@ -333,13 +329,16 @@ fun main() {
                 } else null
             }.getOrNull()
 
-            val format = DocumentFormat.fromFileName(displayName, headText)
-            val codeLang = if (format.isCodeFormat || format == DocumentFormat.MARKDOWN || format == DocumentFormat.TXT) {
-                CodeLanguage.detect(displayName, headText.orEmpty())
+            val byContent = OfficeDocumentEngine.detectFormatFromFileContent(localFile)
+            val byNameOrMime = DocumentFormat.fromFileName(rawDisplayName, headText, effectiveMime)
+            val baseFormat = byContent ?: byNameOrMime
+
+            val codeLang = if (baseFormat.isCodeFormat || baseFormat == DocumentFormat.MARKDOWN || baseFormat == DocumentFormat.TXT) {
+                CodeLanguage.detect(rawDisplayName, headText.orEmpty())
             } else {
                 CodeLanguage.PLAIN
             }
-            val finalFormat = if (format == DocumentFormat.TXT && codeLang != CodeLanguage.PLAIN) {
+            val finalFormat = if (baseFormat == DocumentFormat.TXT && codeLang != CodeLanguage.PLAIN) {
                 when (codeLang) {
                     CodeLanguage.JSON -> DocumentFormat.JSON
                     CodeLanguage.XML -> DocumentFormat.XML
@@ -348,13 +347,23 @@ fun main() {
                     CodeLanguage.MARKDOWN -> DocumentFormat.MARKDOWN
                     else -> DocumentFormat.CODE
                 }
-            } else format
+            } else baseFormat
+
+            val finalTitle = if (
+                '.' !in rawDisplayName &&
+                finalFormat != DocumentFormat.TXT &&
+                finalFormat != DocumentFormat.CODE
+            ) {
+                "$rawDisplayName.${finalFormat.ext}"
+            } else {
+                rawDisplayName
+            }
 
             val snippet = extractPlainText(localFile, finalFormat).replace(Regex("\\s+"), " ").take(140)
 
             val entity = DocumentEntity(
                 id = id,
-                title = displayName,
+                title = finalTitle,
                 formatName = finalFormat.name,
                 localPath = localFile.absolutePath,
                 sourceUri = uri.toString(),
@@ -388,11 +397,41 @@ fun main() {
         )
     }
 
+    private fun officeMediaDir(docId: String): File =
+        File(File(context.filesDir, "office_media"), docId).apply { if (!exists()) mkdirs() }
+
+    fun getCbzCacheDir(docId: String): File =
+        File(File(context.cacheDir, "cbz_pages"), docId).apply { if (!exists()) mkdirs() }
+
+    suspend fun copyPickedImageToMedia(docId: String, imageUri: Uri): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val mime = context.contentResolver.getType(imageUri).orEmpty().lowercase()
+            val ext = when {
+                "png" in mime -> "png"
+                "webp" in mime -> "webp"
+                "gif" in mime -> "gif"
+                else -> "jpg"
+            }
+            val dest = File(officeMediaDir(docId), "img_${System.currentTimeMillis()}.$ext")
+            context.contentResolver.openInputStream(imageUri)?.use { input ->
+                dest.outputStream().use { out -> input.copyTo(out) }
+            } ?: error("Cannot read picked image")
+            dest.absolutePath
+        }
+    }
+
     suspend fun loadRichBlocks(doc: DocumentEntity): List<RichBlock> = withContext(Dispatchers.IO) {
         val file = File(doc.localPath)
         if (!file.exists()) return@withContext listOf(RichBlock(text = ""))
-        when (DocumentFormat.fromId(doc.formatName)) {
-            DocumentFormat.DOCX -> file.inputStream().use { OfficeDocumentEngine.readDocx(it) }
+        val mediaDir = officeMediaDir(doc.id)
+        val actualFormat = OfficeDocumentEngine.detectFormatFromFileContent(file) ?: DocumentFormat.fromId(doc.formatName)
+        when (actualFormat) {
+            DocumentFormat.DOCX -> file.inputStream().use { OfficeDocumentEngine.readDocx(it, mediaDir) }
+            DocumentFormat.DOC -> if (OfficeDocumentEngine.isZipArchive(file)) {
+                file.inputStream().use { OfficeDocumentEngine.readDocx(it, mediaDir) }
+            } else {
+                com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file)
+            }
             DocumentFormat.ODT -> file.inputStream().use { OfficeDocumentEngine.readOdt(it) }
             DocumentFormat.RTF -> OfficeDocumentEngine.readRtf(file.readText(Charsets.UTF_8))
             else -> file.readText(Charsets.UTF_8).split("\n\n").map { RichBlock(text = it) }
@@ -401,8 +440,13 @@ fun main() {
 
     suspend fun saveRichBlocks(doc: DocumentEntity, blocks: List<RichBlock>) = withContext(Dispatchers.IO) {
         val file = File(doc.localPath)
+        val tmp = File(doc.localPath + ".saving")
         when (DocumentFormat.fromId(doc.formatName)) {
-            DocumentFormat.DOCX -> file.outputStream().use { OfficeDocumentEngine.writeDocx(blocks, it) }
+            DocumentFormat.DOCX, DocumentFormat.DOC -> {
+                tmp.outputStream().use { OfficeDocumentEngine.writeDocx(blocks, it, existingFile = file) }
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
             DocumentFormat.ODT -> file.outputStream().use { OfficeDocumentEngine.writeOdt(blocks, it) }
             DocumentFormat.RTF -> file.writeText(OfficeDocumentEngine.writeRtf(blocks))
             else -> file.writeText(OfficeDocumentEngine.blocksToPlainText(blocks))
@@ -415,16 +459,29 @@ fun main() {
     suspend fun loadWorkbook(doc: DocumentEntity): WorkbookData = withContext(Dispatchers.IO) {
         val file = File(doc.localPath)
         if (!file.exists()) return@withContext WorkbookData(listOf(SheetData("Sheet1", List(6) { List(4) { "" } })))
-        when (DocumentFormat.fromId(doc.formatName)) {
+        val actualFormat = OfficeDocumentEngine.detectFormatFromFileContent(file) ?: DocumentFormat.fromId(doc.formatName)
+        when (actualFormat) {
             DocumentFormat.XLSX -> file.inputStream().use { OfficeDocumentEngine.readXlsx(it) }
+            DocumentFormat.ODS -> file.inputStream().use { OfficeDocumentEngine.readOds(it) }
+            DocumentFormat.XLS -> com.example.engine.LegacyAndArchiveFormatEngine.readLegacyXls(file)
             else -> OfficeDocumentEngine.readCsv(file.readText(Charsets.UTF_8))
         }
     }
 
     suspend fun saveWorkbook(doc: DocumentEntity, workbook: WorkbookData) = withContext(Dispatchers.IO) {
         val file = File(doc.localPath)
+        val tmp = File(doc.localPath + ".saving")
         when (DocumentFormat.fromId(doc.formatName)) {
-            DocumentFormat.XLSX -> file.outputStream().use { OfficeDocumentEngine.writeXlsx(workbook, it) }
+            DocumentFormat.ODS -> {
+                tmp.outputStream().use { OfficeDocumentEngine.writeOds(workbook, it) }
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+            DocumentFormat.XLSX, DocumentFormat.XLS -> {
+                tmp.outputStream().use { OfficeDocumentEngine.writeXlsx(workbook, it, existingFile = file) }
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
             else -> file.writeText(OfficeDocumentEngine.writeCsv(workbook.sheets.first()))
         }
         syncBackToSourceUriIfPossible(doc.sourceUri, file)
@@ -435,12 +492,24 @@ fun main() {
     suspend fun loadSlideDeck(doc: DocumentEntity): SlideDeckData = withContext(Dispatchers.IO) {
         val file = File(doc.localPath)
         if (!file.exists()) return@withContext SlideDeckData(listOf(SlideItem(title = "Slide 1", body = "")))
-        file.inputStream().use { OfficeDocumentEngine.readPptx(it) }
+        val mediaDir = officeMediaDir(doc.id)
+        val actualFormat = OfficeDocumentEngine.detectFormatFromFileContent(file) ?: DocumentFormat.fromId(doc.formatName)
+        when (actualFormat) {
+            DocumentFormat.PPT -> if (OfficeDocumentEngine.isZipArchive(file)) {
+                file.inputStream().use { OfficeDocumentEngine.readPptx(it, mediaDir) }
+            } else {
+                com.example.engine.LegacyAndArchiveFormatEngine.readLegacyPpt(file)
+            }
+            else -> file.inputStream().use { OfficeDocumentEngine.readPptx(it, mediaDir) }
+        }
     }
 
     suspend fun saveSlideDeck(doc: DocumentEntity, deck: SlideDeckData) = withContext(Dispatchers.IO) {
         val file = File(doc.localPath)
-        file.outputStream().use { OfficeDocumentEngine.writePptx(deck, it) }
+        val tmp = File(doc.localPath + ".saving")
+        tmp.outputStream().use { OfficeDocumentEngine.writePptx(deck, it, existingFile = file) }
+        tmp.copyTo(file, overwrite = true)
+        tmp.delete()
         syncBackToSourceUriIfPossible(doc.sourceUri, file)
         val snippet = deck.slides.firstOrNull()?.let { "${it.title}: ${it.body}" }.orEmpty().replace("\n", " ").take(140)
         dao.updateDocumentMeta(doc.id, System.currentTimeMillis(), file.length(), snippet, CodeLanguage.PLAIN.name)
@@ -510,7 +579,10 @@ fun main() {
         when (format) {
             DocumentFormat.EPUB -> file.inputStream().use { EbookAndPdfEngine.parseEpub(it, doc.title, coverFile) }
             DocumentFormat.FB2 -> EbookAndPdfEngine.parseFb2(file.readText(Charsets.UTF_8), doc.title, coverFile)
+            DocumentFormat.MOBI -> com.example.engine.LegacyAndArchiveFormatEngine.parseMobi(file, doc.title)
+            DocumentFormat.DJVU -> com.example.engine.LegacyAndArchiveFormatEngine.parseDjvu(file, doc.title)
             DocumentFormat.DOCX -> EbookAndPdfEngine.fromRichBlocks(doc.title, file.inputStream().use { OfficeDocumentEngine.readDocx(it) })
+            DocumentFormat.DOC -> EbookAndPdfEngine.fromRichBlocks(doc.title, com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file))
             DocumentFormat.ODT -> EbookAndPdfEngine.fromRichBlocks(doc.title, file.inputStream().use { OfficeDocumentEngine.readOdt(it) })
             DocumentFormat.RTF -> EbookAndPdfEngine.fromRichBlocks(doc.title, OfficeDocumentEngine.readRtf(file.readText(Charsets.UTF_8)))
             else -> EbookAndPdfEngine.fromTextOrMarkdown(doc.title, format, file.readText(Charsets.UTF_8))
@@ -540,6 +612,7 @@ fun main() {
                     "md" -> {
                         val md = when (format) {
                             DocumentFormat.DOCX -> OfficeDocumentEngine.blocksToMarkdown(file.inputStream().use { OfficeDocumentEngine.readDocx(it) })
+                            DocumentFormat.DOC -> OfficeDocumentEngine.blocksToMarkdown(com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file))
                             DocumentFormat.ODT -> OfficeDocumentEngine.blocksToMarkdown(file.inputStream().use { OfficeDocumentEngine.readOdt(it) })
                             else -> extractPlainText(file, format)
                         }
@@ -555,8 +628,12 @@ fun main() {
                     "csv" -> {
                         if (format == DocumentFormat.CSV) {
                             file.inputStream().use { it.copyTo(out) }
-                        } else if (format == DocumentFormat.XLSX) {
-                            val wb = file.inputStream().use { OfficeDocumentEngine.readXlsx(it) }
+                        } else if (format == DocumentFormat.XLSX || format == DocumentFormat.XLS || format == DocumentFormat.ODS) {
+                            val wb = when (format) {
+                                DocumentFormat.XLS -> com.example.engine.LegacyAndArchiveFormatEngine.readLegacyXls(file)
+                                DocumentFormat.ODS -> file.inputStream().use { OfficeDocumentEngine.readOds(it) }
+                                else -> file.inputStream().use { OfficeDocumentEngine.readXlsx(it) }
+                            }
                             val csvText = OfficeDocumentEngine.writeCsv(wb.sheets.first())
                             out.write(csvText.toByteArray(Charsets.UTF_8))
                         } else {
@@ -566,9 +643,31 @@ fun main() {
                     "xlsx" -> {
                         if (format == DocumentFormat.XLSX) {
                             file.inputStream().use { it.copyTo(out) }
+                        } else if (format == DocumentFormat.XLS) {
+                            val wb = com.example.engine.LegacyAndArchiveFormatEngine.readLegacyXls(file)
+                            OfficeDocumentEngine.writeXlsx(wb, out)
+                        } else if (format == DocumentFormat.ODS) {
+                            val wb = file.inputStream().use { OfficeDocumentEngine.readOds(it) }
+                            OfficeDocumentEngine.writeXlsx(wb, out)
                         } else if (format == DocumentFormat.CSV) {
                             val wb = OfficeDocumentEngine.readCsv(file.readText(Charsets.UTF_8))
                             OfficeDocumentEngine.writeXlsx(wb, out)
+                        } else {
+                            file.inputStream().use { it.copyTo(out) }
+                        }
+                    }
+                    "docx" -> {
+                        if (format == DocumentFormat.DOC && !OfficeDocumentEngine.isZipArchive(file)) {
+                            val blocks = com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file)
+                            OfficeDocumentEngine.writeDocx(blocks, out)
+                        } else {
+                            file.inputStream().use { it.copyTo(out) }
+                        }
+                    }
+                    "pptx" -> {
+                        if (format == DocumentFormat.PPT && !OfficeDocumentEngine.isZipArchive(file)) {
+                            val deck = com.example.engine.LegacyAndArchiveFormatEngine.readLegacyPpt(file)
+                            OfficeDocumentEngine.writePptx(deck, out)
                         } else {
                             file.inputStream().use { it.copyTo(out) }
                         }
@@ -585,20 +684,29 @@ fun main() {
     private fun extractPlainText(file: File, format: DocumentFormat): String = runCatching {
         when (format) {
             DocumentFormat.DOCX -> OfficeDocumentEngine.blocksToPlainText(file.inputStream().use { OfficeDocumentEngine.readDocx(it) })
+            DocumentFormat.DOC -> OfficeDocumentEngine.blocksToPlainText(com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file))
             DocumentFormat.ODT -> OfficeDocumentEngine.blocksToPlainText(file.inputStream().use { OfficeDocumentEngine.readOdt(it) })
             DocumentFormat.RTF -> OfficeDocumentEngine.blocksToPlainText(OfficeDocumentEngine.readRtf(file.readText(Charsets.UTF_8)))
-            DocumentFormat.XLSX -> {
-                val wb = file.inputStream().use { OfficeDocumentEngine.readXlsx(it) }
+            DocumentFormat.XLSX, DocumentFormat.XLS, DocumentFormat.ODS -> {
+                val wb = when (format) {
+                    DocumentFormat.XLS -> com.example.engine.LegacyAndArchiveFormatEngine.readLegacyXls(file)
+                    DocumentFormat.ODS -> file.inputStream().use { OfficeDocumentEngine.readOds(it) }
+                    else -> file.inputStream().use { OfficeDocumentEngine.readXlsx(it) }
+                }
                 wb.sheets.joinToString("\n\n") { s ->
                     "${s.name}:\n" + s.rows.joinToString("\n") { r -> r.joinToString(" | ") }
                 }
             }
-            DocumentFormat.PPTX -> {
-                val deck = file.inputStream().use { OfficeDocumentEngine.readPptx(it) }
+            DocumentFormat.PPTX, DocumentFormat.PPT -> {
+                val deck = if (format == DocumentFormat.PPT) com.example.engine.LegacyAndArchiveFormatEngine.readLegacyPpt(file)
+                else file.inputStream().use { OfficeDocumentEngine.readPptx(it) }
                 deck.slides.mapIndexed { i, s -> "Slide ${i + 1}: ${s.title}\n${s.body}\n${s.notes}" }.joinToString("\n\n")
             }
             DocumentFormat.EPUB -> file.inputStream().use { EbookAndPdfEngine.parseEpub(it, file.name).plainText }
             DocumentFormat.FB2 -> EbookAndPdfEngine.parseFb2(file.readText(Charsets.UTF_8), file.name).plainText
+            DocumentFormat.MOBI -> com.example.engine.LegacyAndArchiveFormatEngine.parseMobi(file, file.name).plainText
+            DocumentFormat.DJVU -> com.example.engine.LegacyAndArchiveFormatEngine.parseDjvu(file, file.name).plainText
+            DocumentFormat.CBZ -> "Comic/Image Book Archive (${file.name})"
             DocumentFormat.PDF -> {
                 val paras = com.example.engine.PdfSmartEngine.extractReflowTextParagraphs(file)
                 if (paras.isNotEmpty()) paras.joinToString("\n\n") else "PDF document (${file.name})"
@@ -606,6 +714,94 @@ fun main() {
             else -> file.readText(Charsets.UTF_8)
         }
     }.getOrDefault("")
+
+    private fun copyUriContentWithVirtualFallback(uri: Uri, localFile: File): String? {
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            File(uri.path!!).inputStream().use { input ->
+                localFile.outputStream().use { output -> input.copyTo(output) }
+            }
+            return null
+        }
+
+        val rawMime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val isVirtualGoogleDoc = rawMime?.startsWith("application/vnd.google-apps.", ignoreCase = true) == true
+
+        if (isVirtualGoogleDoc) {
+            val exportMime = pickPreferredVirtualExportMime(uri, rawMime)
+            if (exportMime != null) {
+                val copied = runCatching {
+                    context.contentResolver.openTypedAssetFileDescriptor(uri, exportMime, null)?.createInputStream()?.use { input ->
+                        localFile.outputStream().use { output -> input.copyTo(output) }
+                        true
+                    } ?: false
+                }.getOrDefault(false)
+                if (copied && localFile.length() > 0L) return exportMime
+            }
+        }
+
+        val directCopied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                localFile.outputStream().use { output -> input.copyTo(output) }
+                true
+            } ?: false
+        }.getOrDefault(false)
+        if (directCopied && localFile.length() > 0L) return rawMime
+
+        val exportMime = pickPreferredVirtualExportMime(uri, rawMime)
+        if (exportMime != null) {
+            val typedCopied = runCatching {
+                context.contentResolver.openTypedAssetFileDescriptor(uri, exportMime, null)?.createInputStream()?.use { input ->
+                    localFile.outputStream().use { output -> input.copyTo(output) }
+                    true
+                } ?: false
+            }.getOrDefault(false)
+            if (typedCopied && localFile.length() > 0L) return exportMime
+        }
+
+        error("Cannot open selected file")
+    }
+
+    private fun pickPreferredVirtualExportMime(uri: Uri, rawMime: String?): String? {
+        val streamTypes = runCatching {
+            context.contentResolver.getStreamTypes(uri, "*/*")
+        }.getOrNull().orEmpty().toList()
+        if (streamTypes.isEmpty()) return null
+
+        val lowerHint = rawMime.orEmpty().lowercase()
+        val preferredOrder = when {
+            "spreadsheet" in lowerHint || streamTypes.any { "spreadsheet" in it.lowercase() } -> listOf(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.oasis.opendocument.spreadsheet",
+                "application/x-vnd.oasis.opendocument.spreadsheet",
+                "text/csv",
+                "application/pdf"
+            )
+            "presentation" in lowerHint || streamTypes.any { "presentation" in it.lowercase() } -> listOf(
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "application/pdf"
+            )
+            "document" in lowerHint || streamTypes.any { "wordprocessingml" in it.lowercase() } -> listOf(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.oasis.opendocument.text",
+                "application/rtf",
+                "application/pdf",
+                "text/plain"
+            )
+            else -> listOf(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "application/pdf",
+                "text/csv",
+                "text/plain"
+            )
+        }
+
+        preferredOrder.forEach { target ->
+            streamTypes.firstOrNull { it.substringBefore(';').trim().equals(target, ignoreCase = true) }?.let { return it }
+        }
+        return streamTypes.firstOrNull { !it.startsWith("application/vnd.google-apps.", ignoreCase = true) }
+    }
 
     private fun syncBackToSourceUriIfPossible(sourceUri: String?, file: File) {
         if (sourceUri.isNullOrBlank()) return

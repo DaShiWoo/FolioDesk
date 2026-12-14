@@ -205,6 +205,53 @@ class FolioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun exportOfflineBackup(targetUri: Uri) {
+        val app = getApplication<Application>()
+        val isUk = preferences.value.language == AppLanguage.UK
+        viewModelScope.launch {
+            val res = com.example.data.LocalBackupManager.exportOfflineBackup(
+                context = app,
+                dao = database.folioDao(),
+                prefs = preferences.value,
+                targetUri = targetUri
+            )
+            res.onSuccess { s ->
+                _snackbarMessage.value = if (isUk) {
+                    "Бекап збережено: ${s.documentsCount} док., ${s.bookmarksCount} закл., ${s.fontsCount} шрифтів"
+                } else {
+                    "Backup saved: ${s.documentsCount} docs, ${s.bookmarksCount} bookmarks, ${s.fontsCount} fonts"
+                }
+            }.onFailure { err ->
+                Log.e(TAG, "Backup export failed", err)
+                _snackbarMessage.value = err.localizedMessage ?: "Backup export failed"
+            }
+        }
+    }
+
+    fun restoreOfflineBackup(sourceUri: Uri) {
+        val app = getApplication<Application>()
+        val isUk = preferences.value.language == AppLanguage.UK
+        viewModelScope.launch {
+            val res = com.example.data.LocalBackupManager.restoreOfflineBackup(
+                context = app,
+                dao = database.folioDao(),
+                prefsRepo = prefsRepo,
+                sourceUri = sourceUri
+            )
+            res.onSuccess { s ->
+                _customImportedFonts.value = com.example.engine.DocumentFontManager.loadCustomImportedFonts(app)
+                _snackbarMessage.value = if (isUk) {
+                    "Відновлено: ${s.documentsCount} док., ${s.bookmarksCount} закл., ${s.fontsCount} шрифтів"
+                } else {
+                    "Restored: ${s.documentsCount} docs, ${s.bookmarksCount} bookmarks, ${s.fontsCount} fonts"
+                }
+            }.onFailure { err ->
+                Log.e(TAG, "Backup restore failed", err)
+                _snackbarMessage.value = err.localizedMessage ?: "Backup restore failed"
+            }
+        }
+    }
+
     suspend fun extractPdfPageReflowWithGemini(pageBitmap: Bitmap, isUk: Boolean): Result<String> {
         val prompt = if (isUk) {
             "Витягни та акуратно відформатуй увесь читабельний текст із цієї сторінки PDF у чисті абзаци для зручного читання на телефоні. Без зайвих коментарів, лише текст сторінки."

@@ -27,13 +27,20 @@ enum class DocumentFormat(
     CODE("code", "CODE", "text/plain", isCodeFormat = true),
     PDF("pdf", "PDF", "application/pdf", isBookCapable = true),
     DOCX("docx", "DOCX", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", isBookCapable = true),
+    DOC("doc", "DOC", "application/msword", isBookCapable = true),
     ODT("odt", "ODT", "application/vnd.oasis.opendocument.text", isBookCapable = true),
     RTF("rtf", "RTF", "application/rtf", isBookCapable = true),
     XLSX("xlsx", "XLSX", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    XLS("xls", "XLS", "application/vnd.ms-excel"),
+    ODS("ods", "ODS", "application/vnd.oasis.opendocument.spreadsheet"),
     CSV("csv", "CSV", "text/csv"),
     PPTX("pptx", "PPTX", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    PPT("ppt", "PPT", "application/vnd.ms-powerpoint"),
     EPUB("epub", "EPUB", "application/epub+zip", isBookCapable = true),
     FB2("fb2", "FB2", "application/x-fictionbook+xml", isBookCapable = true),
+    MOBI("mobi", "MOBI", "application/x-mobipocket-ebook", isBookCapable = true),
+    DJVU("djvu", "DJVU", "image/vnd.djvu", isBookCapable = true),
+    CBZ("cbz", "CBZ", "application/vnd.comicbook+zip", isBookCapable = true),
     TXT("txt", "TXT", "text/plain", isBookCapable = true);
 
     fun matchesFilter(filter: WorkspaceFilter, isFavorite: Boolean): Boolean = when (filter) {
@@ -41,10 +48,10 @@ enum class DocumentFormat(
         WorkspaceFilter.MARKDOWN -> this == MARKDOWN
         WorkspaceFilter.CODE -> isCodeFormat
         WorkspaceFilter.PDF -> this == PDF
-        WorkspaceFilter.WORD -> this in setOf(DOCX, ODT, RTF)
-        WorkspaceFilter.SHEETS -> this in setOf(XLSX, CSV)
-        WorkspaceFilter.SLIDES -> this == PPTX
-        WorkspaceFilter.BOOKS -> this in setOf(EPUB, FB2) || isBookCapable
+        WorkspaceFilter.WORD -> this in setOf(DOCX, DOC, ODT, RTF)
+        WorkspaceFilter.SHEETS -> this in setOf(XLSX, XLS, ODS, CSV)
+        WorkspaceFilter.SLIDES -> this in setOf(PPTX, PPT)
+        WorkspaceFilter.BOOKS -> this in setOf(EPUB, FB2, MOBI, DJVU, CBZ) || isBookCapable
         WorkspaceFilter.FAVORITES -> isFavorite
     }
 
@@ -55,26 +62,65 @@ enum class DocumentFormat(
             "php", "rb", "swift", "dart", "toml", "ini", "env", "properties", "gradle", "log"
         )
 
-        fun fromFileName(fileName: String, contentHint: String? = null): DocumentFormat {
+        fun fromFileName(fileName: String, contentHint: String? = null, mimeTypeHint: String? = null): DocumentFormat {
             val ext = fileName.substringAfterLast('.', "").lowercase()
-            return when (ext) {
+            val byExt = when (ext) {
                 "md", "markdown", "mdx" -> MARKDOWN
                 "json", "jsonl", "geojson" -> JSON
                 "xml", "svg", "plist", "xhtml" -> XML
                 "yaml", "yml" -> YAML
                 "html", "htm" -> HTML
                 "pdf" -> PDF
-                "docx", "doc" -> DOCX
+                "docx" -> DOCX
+                "doc" -> DOC
                 "odt" -> ODT
                 "rtf" -> RTF
-                "xlsx", "xls" -> XLSX
+                "xlsx", "xlsm" -> XLSX
+                "xls" -> XLS
+                "ods" -> ODS
                 "csv", "tsv" -> CSV
-                "pptx", "ppt" -> PPTX
+                "pptx" -> PPTX
+                "ppt" -> PPT
                 "epub" -> EPUB
                 "fb2" -> FB2
+                "mobi", "prc", "azw", "azw3" -> MOBI
+                "djvu", "djv" -> DJVU
+                "cbz" -> CBZ
                 in CODE_EXTENSIONS -> CODE
                 "txt" -> detectFromContent(contentHint) ?: TXT
-                else -> detectFromContent(contentHint) ?: TXT
+                else -> null
+            }
+            if (byExt != null) return byExt
+            fromMimeType(mimeTypeHint)?.let { return it }
+            return detectFromContent(contentHint) ?: TXT
+        }
+
+        fun fromMimeType(mimeType: String?): DocumentFormat? {
+            val mime = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+            if (mime.isEmpty()) return null
+            return when (mime) {
+                "application/pdf" -> PDF
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> DOCX
+                "application/msword" -> DOC
+                "application/vnd.oasis.opendocument.text" -> ODT
+                "application/rtf", "text/rtf" -> RTF
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> XLSX
+                "application/vnd.ms-excel" -> XLS
+                "application/vnd.oasis.opendocument.spreadsheet" -> ODS
+                "text/csv", "text/comma-separated-values", "application/csv", "text/tab-separated-values" -> CSV
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> PPTX
+                "application/vnd.ms-powerpoint" -> PPT
+                "application/epub+zip" -> EPUB
+                "application/x-fictionbook+xml", "application/fb2+xml" -> FB2
+                "application/x-mobipocket-ebook" -> MOBI
+                "image/vnd.djvu", "image/x-djvu" -> DJVU
+                "application/vnd.comicbook+zip", "application/x-cbz" -> CBZ
+                "text/markdown" -> MARKDOWN
+                "application/json" -> JSON
+                "text/html" -> HTML
+                "application/xml", "text/xml" -> XML
+                "application/yaml", "application/x-yaml", "text/yaml" -> YAML
+                else -> null
             }
         }
 

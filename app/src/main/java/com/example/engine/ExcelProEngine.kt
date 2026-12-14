@@ -145,6 +145,31 @@ object ExcelProEngine {
         data class Err(val code: String) : EvalVal
     }
 
+    private val supportedFunctions: Set<String> = setOf(
+        "SUM", "AVERAGE", "AVG", "MIN", "MAX", "COUNT", "COUNTA", "COUNTBLANK", "PRODUCT",
+        "MEDIAN", "STDEV", "STDEV.S", "VAR", "VAR.S", "LARGE", "SMALL", "PERCENTILE", "RANK",
+        "ABS", "SQRT", "POWER", "MOD", "INT", "ROUND", "ROUNDUP", "ROUNDDOWN", "PI", "RAND",
+        "SUMPRODUCT", "COUNTIF", "SUMIF", "AVERAGEIF", "SUMIFS", "COUNTIFS",
+        "IF", "IFS", "AND", "OR", "NOT", "XOR", "IFERROR", "IFNA", "ISBLANK", "ISNUMBER", "ISTEXT",
+        "VLOOKUP", "HLOOKUP", "XLOOKUP", "INDEX", "MATCH", "CHOOSE",
+        "CONCAT", "CONCATENATE", "TEXTJOIN", "LEFT", "RIGHT", "MID", "LEN", "TRIM",
+        "UPPER", "LOWER", "PROPER", "FIND", "SEARCH", "SUBSTITUTE", "VALUE",
+        "PMT", "FV", "PV", "NPV", "TODAY", "NOW", "YEAR", "MONTH", "DAY"
+    )
+
+    fun canEvaluateFormula(rawFormula: String): Boolean {
+        val expr = rawFormula.trim().removePrefix("=").trim()
+        if (expr.isEmpty()) return false
+        if (expr.contains('{') || expr.contains('}') || expr.contains('[')) return false
+        val strippedStrings = expr.replace(Regex("\"[^\"]*\""), "\"\"")
+        val fnCalls = Regex("([A-Za-z_][A-Za-z0-9_.]*)\\s*\\(").findAll(strippedStrings)
+        for (m in fnCalls) {
+            val fnName = m.groupValues[1].uppercase(Locale.US)
+            if (fnName !in supportedFunctions) return false
+        }
+        return true
+    }
+
     fun evaluateCell(
         rawValue: String,
         sheet: SheetData,

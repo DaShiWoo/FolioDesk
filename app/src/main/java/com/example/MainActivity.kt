@@ -58,6 +58,7 @@ import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.stringsFor
 import com.example.ui.screens.AiAndJunkAnalyzerScreen
+import com.example.ui.screens.CbzComicReaderScreen
 import com.example.ui.screens.MarkdownCodeEditorScreen
 import com.example.ui.screens.PdfViewerAnnotatorScreen
 import com.example.ui.screens.ReaderShelfScreen
@@ -238,13 +239,17 @@ private fun FolioDeskApp(
         }
     }
 
+    val readerPreferredFormats = remember {
+        setOf(DocumentFormat.EPUB, DocumentFormat.FB2, DocumentFormat.MOBI, DocumentFormat.DJVU)
+    }
+
     // Automatically open files launched from Android File Manager / Email / Messenger ("Open With")
     LaunchedEffect(pendingExternalUri) {
         val uri = pendingExternalUri ?: return@LaunchedEffect
         onConsumeExternalUri()
         viewModel.importDocument(uri) { entity ->
             val fmt = DocumentFormat.fromId(entity.formatName)
-            activeRoute = if (fmt in setOf(DocumentFormat.EPUB, DocumentFormat.FB2)) {
+            activeRoute = if (fmt in readerPreferredFormats) {
                 ActiveDocumentRoute.Reader(entity)
             } else {
                 ActiveDocumentRoute.Editor(entity)
@@ -258,7 +263,7 @@ private fun FolioDeskApp(
         if (uri != null) {
             viewModel.importDocument(uri) { entity ->
                 val fmt = DocumentFormat.fromId(entity.formatName)
-                activeRoute = if (fmt in setOf(DocumentFormat.EPUB, DocumentFormat.FB2)) {
+                activeRoute = if (fmt in readerPreferredFormats) {
                     ActiveDocumentRoute.Reader(entity)
                 } else {
                     ActiveDocumentRoute.Editor(entity)
@@ -292,6 +297,22 @@ private fun FolioDeskApp(
         )
     }
 
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportOfflineBackup(uri)
+        }
+    }
+
+    val restoreBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.restoreOfflineBackup(uri)
+        }
+    }
+
     val createExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
@@ -312,8 +333,8 @@ private fun FolioDeskApp(
     fun openDocument(doc: DocumentEntity, preferReader: Boolean) {
         val fmt = DocumentFormat.fromId(doc.formatName)
         activeRoute = when {
-            fmt == DocumentFormat.PDF -> ActiveDocumentRoute.Editor(doc) // PDF has dedicated native smart adaptive viewer/annotator
-            preferReader || fmt in setOf(DocumentFormat.EPUB, DocumentFormat.FB2) -> ActiveDocumentRoute.Reader(doc)
+            fmt == DocumentFormat.PDF || fmt == DocumentFormat.CBZ -> ActiveDocumentRoute.Editor(doc) // Dedicated native visual viewers
+            preferReader || fmt in readerPreferredFormats -> ActiveDocumentRoute.Reader(doc)
             else -> ActiveDocumentRoute.Editor(doc)
         }
     }
@@ -347,7 +368,14 @@ private fun FolioDeskApp(
                         when (route) {
                             is ActiveDocumentRoute.Reader -> {
                                 val fmt = DocumentFormat.fromId(route.doc.formatName)
-                                val canEdit = fmt !in setOf(DocumentFormat.EPUB, DocumentFormat.FB2, DocumentFormat.PDF)
+                                val canEdit = fmt !in setOf(
+                                    DocumentFormat.EPUB,
+                                    DocumentFormat.FB2,
+                                    DocumentFormat.MOBI,
+                                    DocumentFormat.DJVU,
+                                    DocumentFormat.CBZ,
+                                    DocumentFormat.PDF
+                                )
                                 UniversalReaderScreen(
                                     doc = route.doc,
                                     prefs = prefs,
@@ -372,7 +400,14 @@ private fun FolioDeskApp(
                                         onExportRequest = { ext -> triggerExport(doc, ext) },
                                         onBack = { activeRoute = null }
                                     )
-                                    DocumentFormat.DOCX, DocumentFormat.ODT, DocumentFormat.RTF -> WordRichEditorScreen(
+                                    DocumentFormat.CBZ -> CbzComicReaderScreen(
+                                        doc = doc,
+                                        prefs = prefs,
+                                        viewModel = viewModel,
+                                        onExportRequest = { ext -> triggerExport(doc, ext) },
+                                        onBack = { activeRoute = null }
+                                    )
+                                    DocumentFormat.DOCX, DocumentFormat.DOC, DocumentFormat.ODT, DocumentFormat.RTF -> WordRichEditorScreen(
                                         doc = doc,
                                         prefs = prefs,
                                         aiState = aiState,
@@ -382,7 +417,7 @@ private fun FolioDeskApp(
                                         onOpenInReader = { activeRoute = ActiveDocumentRoute.Reader(doc) },
                                         onBack = { activeRoute = null }
                                     )
-                                    DocumentFormat.XLSX, DocumentFormat.CSV -> SpreadsheetEditorScreen(
+                                    DocumentFormat.XLSX, DocumentFormat.XLS, DocumentFormat.ODS, DocumentFormat.CSV -> SpreadsheetEditorScreen(
                                         doc = doc,
                                         prefs = prefs,
                                         aiState = aiState,
@@ -390,7 +425,7 @@ private fun FolioDeskApp(
                                         onExportRequest = { ext -> triggerExport(doc, ext) },
                                         onBack = { activeRoute = null }
                                     )
-                                    DocumentFormat.PPTX -> SlideDeckEditorScreen(
+                                    DocumentFormat.PPTX, DocumentFormat.PPT -> SlideDeckEditorScreen(
                                         doc = doc,
                                         prefs = prefs,
                                         aiState = aiState,
@@ -398,7 +433,7 @@ private fun FolioDeskApp(
                                         onExportRequest = { ext -> triggerExport(doc, ext) },
                                         onBack = { activeRoute = null }
                                     )
-                                    DocumentFormat.EPUB, DocumentFormat.FB2 -> UniversalReaderScreen(
+                                    DocumentFormat.EPUB, DocumentFormat.FB2, DocumentFormat.MOBI, DocumentFormat.DJVU -> UniversalReaderScreen(
                                         doc = doc,
                                         prefs = prefs,
                                         aiState = aiState,
@@ -535,6 +570,14 @@ private fun FolioDeskApp(
                                         viewModel = viewModel,
                                         updateState = updateState,
                                         onRequestImportFont = { requestImportCustomFont() },
+                                        onRequestExportBackup = {
+                                            exportBackupLauncher.launch("FolioDesk_Backup.zip")
+                                        },
+                                        onRequestRestoreBackup = {
+                                            restoreBackupLauncher.launch(
+                                                arrayOf("application/zip", "application/octet-stream", "*/*")
+                                            )
+                                        },
                                         onCheckPlayUpdate = onManualCheckUpdate,
                                         onOpenClosedTesting = onOpenClosedTesting
                                     )

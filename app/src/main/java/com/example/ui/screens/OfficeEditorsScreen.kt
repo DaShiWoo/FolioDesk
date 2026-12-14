@@ -1,7 +1,13 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -15,10 +21,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -55,6 +63,7 @@ import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.FormatItalic
 import androidx.compose.material.icons.filled.FormatStrikethrough
 import androidx.compose.material.icons.filled.FormatUnderlined
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
@@ -66,6 +75,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -94,8 +104,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
@@ -126,12 +139,38 @@ import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.LocalFolioColors
 import com.example.ui.theme.LocalViewportMetrics
+import com.example.ui.theme.ViewportClass
 import com.example.viewmodel.DocAiUiState
 import com.example.viewmodel.FolioViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 import kotlin.math.ceil
+
+@Composable
+private fun rememberDecodedLocalBitmap(path: String, maxDimPx: Int = 1280): Bitmap? {
+    var bmp by remember(path) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(path) {
+        bmp = if (path.isBlank()) null else withContext(Dispatchers.IO) {
+            runCatching {
+                val f = File(path)
+                if (!f.exists()) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                var sample = 1
+                while (bounds.outWidth / sample > maxDimPx || bounds.outHeight / sample > maxDimPx) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeFile(path, opts)
+            }.getOrNull()
+        }
+    }
+    return bmp
+}
 
 private fun parseColorHex(hex: String): Color? {
     val clean = hex.trim().removePrefix("#")
@@ -167,6 +206,7 @@ fun WordRichEditorScreen(
     val redoStack = remember(doc.id) { mutableStateListOf<List<RichBlock>>() }
     var docFontProfile by remember(doc.id) { mutableStateOf<DocumentFontProfile?>(null) }
     val customFonts by viewModel.customImportedFonts.collectAsStateWithLifecycle()
+    var isLoading by remember(doc.id) { mutableStateOf(true) }
     var selectedIdx by remember(doc.id) { mutableIntStateOf(0) }
     var showFontSheet by remember { mutableStateOf(false) }
     var showAiSheet by remember { mutableStateOf(false) }
@@ -174,13 +214,45 @@ fun WordRichEditorScreen(
     var showFindReplace by remember { mutableStateOf(false) }
     var showOutlineSheet by remember { mutableStateOf(false) }
     var showTemplatesSheet by remember { mutableStateOf(false) }
+    var replaceImageBlockIdx by remember { mutableIntStateOf(-1) }
+
+    val wordPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = viewModel.repository.copyPickedImageToMedia(doc.id, uri)
+                res.onSuccess { localPath ->
+                    undoStack.add(blocks.toList())
+                    if (undoStack.size > 30) undoStack.removeAt(0)
+                    redoStack.clear()
+                    if (replaceImageBlockIdx in blocks.indices && blocks[replaceImageBlockIdx].kind == BlockKind.IMAGE) {
+                        blocks[replaceImageBlockIdx] = blocks[replaceImageBlockIdx].copy(imagePath = localPath)
+                        selectedIdx = replaceImageBlockIdx
+                    } else {
+                        val insertPos = (selectedIdx + 1).coerceIn(0, blocks.size)
+                        blocks.add(insertPos, RichBlock(kind = BlockKind.IMAGE, imagePath = localPath, align = BlockAlign.CENTER))
+                        selectedIdx = insertPos
+                    }
+                    replaceImageBlockIdx = -1
+                    viewModel.postMessage(if (isUk) "Зображення додано в документ" else "Image added to document")
+                }.onFailure {
+                    viewModel.postMessage(if (isUk) "Не вдалося завантажити фото" else "Failed to load image")
+                }
+            }
+        } else {
+            replaceImageBlockIdx = -1
+        }
+    }
 
     LaunchedEffect(doc.id) {
+        isLoading = true
         blocks.clear()
         blocks.addAll(viewModel.repository.loadRichBlocks(doc))
         docFontProfile = viewModel.repository.loadDocumentFontProfile(doc)
         undoStack.clear()
         redoStack.clear()
+        isLoading = false
     }
 
     val activeRichFontFamily = remember(prefs.useDocumentEmbeddedFont, prefs.customImportedFontPath, prefs.readerFont, docFontProfile, customFonts) {
@@ -304,6 +376,18 @@ fun WordRichEditorScreen(
                                     },
                                     modifier = Modifier.size(34.dp)
                                 ) { Icon(Icons.AutoMirrored.Filled.Redo, strings.redo, Modifier.size(18.dp)) }
+                            }
+                            item {
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        replaceImageBlockIdx = -1
+                                        wordPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                    },
+                                    label = { Text(if (isUk) "+ Фото" else "+ Image", style = MaterialTheme.typography.labelSmall) },
+                                    leadingIcon = { Icon(Icons.Filled.AddPhotoAlternate, null, Modifier.size(15.dp)) },
+                                    modifier = Modifier.testTag("word_insert_image_btn")
+                                )
                             }
                             item {
                                 FilterChip(
@@ -549,7 +633,27 @@ fun WordRichEditorScreen(
             }
         }
     ) { innerPadding ->
-        LazyColumn(
+        if (isLoading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .background(MaterialTheme.colorScheme.background),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator()
+                    Text(
+                        text = if (isUk) "Відкриття документа..." else "Opening document...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize().padding(innerPadding).background(MaterialTheme.colorScheme.background),
             contentPadding = PaddingValues(viewport.screenPadding),
@@ -558,6 +662,94 @@ fun WordRichEditorScreen(
             itemsIndexed(blocks, key = { _, b -> b.id }) { idx, block ->
                 val isSelected = idx == selectedIdx
                 when (block.kind) {
+                    BlockKind.IMAGE -> {
+                        val bmp = rememberDecodedLocalBitmap(block.imagePath, maxDimPx = 1400)
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            border = BorderStroke(if (isSelected) 2.dp else 1.dp, if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth().clickable { selectedIdx = idx }
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = block.imageCaption.ifBlank { "Document image" },
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(220.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                                    )
+                                } else {
+                                    Text(
+                                        text = if (isUk) "Зображення не знайдено" else "Image preview unavailable",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(20.dp)
+                                    )
+                                }
+                                BasicTextField(
+                                    value = block.imageCaption,
+                                    onValueChange = { cap ->
+                                        selectedIdx = idx
+                                        blocks[idx] = block.copy(imageCaption = cap)
+                                    },
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                                        fontStyle = FontStyle.Italic,
+                                        textAlign = TextAlign.Center,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    decorationBox = { inner ->
+                                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                            if (block.imageCaption.isEmpty()) {
+                                                Text(
+                                                    text = if (isUk) "Підпис до зображення..." else "Image caption...",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.outline
+                                                )
+                                            }
+                                            inner()
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                if (isSelected) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                replaceImageBlockIdx = idx
+                                                wordPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.AddPhotoAlternate, null, Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(if (isUk) "Замінити" else "Replace", maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                pushUndoSnapshot()
+                                                blocks.removeAt(idx)
+                                                if (blocks.isEmpty()) blocks.add(RichBlock(text = ""))
+                                                selectedIdx = (idx - 1).coerceAtLeast(0)
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.Delete, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(strings.delete, color = MaterialTheme.colorScheme.error, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     BlockKind.PAGE_BREAK -> {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -742,6 +934,24 @@ fun WordRichEditorScreen(
                                         color = explicitColor
                                     ),
                                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    decorationBox = { inner ->
+                                        Box(Modifier.fillMaxWidth()) {
+                                            if (block.text.isEmpty()) {
+                                                Text(
+                                                    text = when (block.kind) {
+                                                        BlockKind.H1, BlockKind.H2, BlockKind.H3 -> if (isUk) "Заголовок..." else "Heading..."
+                                                        else -> if (isUk) "Почніть вводити текст..." else "Start typing..."
+                                                    },
+                                                    style = TextStyle(
+                                                        fontFamily = activeRichFontFamily,
+                                                        fontSize = computedSizeSp.sp,
+                                                        color = MaterialTheme.colorScheme.outline
+                                                    )
+                                                )
+                                            }
+                                            inner()
+                                        }
+                                    },
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -751,17 +961,30 @@ fun WordRichEditorScreen(
             }
 
             item {
-                Button(
-                    onClick = {
-                        pushUndoSnapshot()
-                        blocks.add(RichBlock(kind = BlockKind.PARAGRAPH, text = ""))
-                        selectedIdx = blocks.lastIndex
-                    },
-                    modifier = Modifier.fillMaxWidth().testTag("word_add_block_btn")
-                ) {
-                    Icon(Icons.Filled.Add, null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(strings.addBlock)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            pushUndoSnapshot()
+                            blocks.add(RichBlock(kind = BlockKind.PARAGRAPH, text = ""))
+                            selectedIdx = blocks.lastIndex
+                        },
+                        modifier = Modifier.weight(1f).testTag("word_add_block_btn")
+                    ) {
+                        Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.addBlock, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            replaceImageBlockIdx = -1
+                            wordPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        modifier = Modifier.testTag("word_bottom_add_image_btn")
+                    ) {
+                        Icon(Icons.Filled.AddPhotoAlternate, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isUk) "Фото" else "Image", maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }
@@ -963,6 +1186,7 @@ fun SlideDeckEditorScreen(
     val isPro = prefs.officeProMode
 
     val slides = remember(doc.id) { mutableStateListOf<SlideItem>() }
+    var isLoading by remember(doc.id) { mutableStateOf(true) }
     var activeIdx by remember(doc.id) { mutableIntStateOf(0) }
     var showAiSheet by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
@@ -970,14 +1194,30 @@ fun SlideDeckEditorScreen(
     var showPresenterNotes by remember { mutableStateOf(false) }
     var elapsedSec by remember { mutableIntStateOf(0) }
 
+    val slidePhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null && activeIdx in slides.indices) {
+            scope.launch {
+                val res = viewModel.repository.copyPickedImageToMedia(doc.id, uri)
+                res.onSuccess { localPath ->
+                    slides[activeIdx] = slides[activeIdx].copy(imagePath = localPath)
+                    viewModel.postMessage(if (isUk) "Фото додано на слайд" else "Image added to slide")
+                }
+            }
+        }
+    }
+
     BackHandler {
         if (presentationMode) presentationMode = false else onBack()
     }
 
     LaunchedEffect(doc.id) {
+        isLoading = true
         slides.clear()
         slides.addAll(viewModel.repository.loadSlideDeck(doc).slides)
         activeIdx = 0
+        isLoading = false
     }
 
     LaunchedEffect(presentationMode) {
@@ -1003,7 +1243,7 @@ fun SlideDeckEditorScreen(
         }
     }
 
-    // ===== FULL-SCREEN SLIDESHOW PRESENTATION MODE (PRO) =====
+    // ===== FULL-SCREEN SLIDESHOW PRESENTATION MODE =====
     if (presentationMode && current != null) {
         val pal = slidePaletteFor(current.themePreset)
         val mins = elapsedSec / 60
@@ -1018,7 +1258,8 @@ fun SlideDeckEditorScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 48.dp, bottom = 72.dp),
+                    .padding(top = 52.dp, bottom = 72.dp)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = if (current.layout in setOf(SlideLayout.TITLE_ONLY, SlideLayout.BIG_STAT, SlideLayout.QUOTE_HERO)) Alignment.CenterHorizontally else Alignment.Start
             ) {
@@ -1073,6 +1314,21 @@ fun SlideDeckEditorScreen(
                             lineHeight = 29.sp,
                             color = pal.text,
                             textAlign = if (current.layout == SlideLayout.TITLE_ONLY) TextAlign.Center else TextAlign.Start
+                        )
+                    }
+                }
+                if (current.imagePath.isNotBlank()) {
+                    val slideBmp = rememberDecodedLocalBitmap(current.imagePath, maxDimPx = 1400)
+                    if (slideBmp != null) {
+                        Spacer(Modifier.height(14.dp))
+                        Image(
+                            bitmap = slideBmp.asImageBitmap(),
+                            contentDescription = current.title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(220.dp)
+                                .clip(RoundedCornerShape(12.dp))
                         )
                     }
                 }
@@ -1147,7 +1403,7 @@ fun SlideDeckEditorScreen(
                         isUk = isUk,
                         onToggle = { viewModel.setOfficeProMode(!isPro) }
                     )
-                    if (isPro) {
+                    if (slides.isNotEmpty()) {
                         IconButton(onClick = { presentationMode = true }, modifier = Modifier.testTag("slides_present_btn")) {
                             Icon(Icons.Filled.PlayArrow, if (isUk) "Показ слайдів" else "Present", tint = MaterialTheme.colorScheme.primary)
                         }
@@ -1167,7 +1423,26 @@ fun SlideDeckEditorScreen(
             )
         }
     ) { innerPadding ->
-        Column(
+        if (isLoading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator()
+                    Text(
+                        text = if (isUk) "Завантаження слайдів..." else "Loading slides...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
@@ -1176,41 +1451,117 @@ fun SlideDeckEditorScreen(
                 .imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Slide strip
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Visual Slide Thumbnails Strip
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 itemsIndexed(slides) { idx, s ->
-                    FilterChip(
-                        selected = idx == activeIdx,
-                        onClick = { activeIdx = idx },
-                        label = { Text("${idx + 1}. ${s.title.take(14)}") }
-                    )
+                    val isSel = idx == activeIdx
+                    val thumbPal = slidePaletteFor(s.themePreset)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = thumbPal.bg,
+                        border = BorderStroke(
+                            width = if (isSel) 2.5.dp else 1.dp,
+                            color = if (isSel) MaterialTheme.colorScheme.primary else thumbPal.accent.copy(alpha = 0.45f)
+                        ),
+                        tonalElevation = if (isSel) 3.dp else 1.dp,
+                        modifier = Modifier
+                            .width(128.dp)
+                            .height(82.dp)
+                            .clickable { activeIdx = idx }
+                            .testTag("slide_thumb_$idx")
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(8.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (isSel) MaterialTheme.colorScheme.primary else thumbPal.accent.copy(alpha = 0.2f)
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isSel) MaterialTheme.colorScheme.onPrimary else thumbPal.accent,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                    )
+                                }
+                                if (s.imagePath.isNotBlank()) {
+                                    Icon(
+                                        Icons.Filled.AddPhotoAlternate,
+                                        contentDescription = null,
+                                        tint = thumbPal.accent,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = s.title.ifBlank { if (isUk) "Слайд ${idx + 1}" else "Slide ${idx + 1}" },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = thumbPal.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = s.body.replace("\n", " ").ifBlank { "…" },
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = thumbPal.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
                 item {
-                    FilterChip(
-                        selected = false,
-                        onClick = {
-                            slides.add(
-                                SlideItem(
-                                    title = "Slide ${slides.size + 1}",
-                                    body = "• ",
-                                    themePreset = current?.themePreset ?: SlideThemePreset.WARM_PAPER
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .width(96.dp)
+                            .height(82.dp)
+                            .clickable {
+                                slides.add(
+                                    SlideItem(
+                                        title = if (isUk) "Слайд ${slides.size + 1}" else "Slide ${slides.size + 1}",
+                                        body = "• ",
+                                        themePreset = current?.themePreset ?: SlideThemePreset.WARM_PAPER
+                                    )
                                 )
+                                activeIdx = slides.lastIndex
+                            }
+                            .testTag("slide_add_btn")
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = strings.addSlide,
+                                style = MaterialTheme.typography.labelSmall,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            activeIdx = slides.lastIndex
-                        },
-                        label = { Text(strings.addSlide) },
-                        leadingIcon = { Icon(Icons.Filled.Add, null, Modifier.size(16.dp)) }
-                    )
+                        }
+                    }
                 }
             }
 
             if (current != null) {
-                val pal = if (isPro) slidePaletteFor(current.themePreset) else SlidePalette(
-                    MaterialTheme.colorScheme.surfaceContainerLowest,
-                    MaterialTheme.colorScheme.primary,
-                    MaterialTheme.colorScheme.onSurface,
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                val pal = slidePaletteFor(current.themePreset)
 
                 // PRO Layout & Theme Selector Strips
                 if (isPro) {
@@ -1234,19 +1585,37 @@ fun SlideDeckEditorScreen(
                     }
                 }
 
-                // 16:10 Editorial Slide Canvas
+                // Responsive Editorial Slide Canvas (adapts height to content so text never clips)
                 Card(
                     shape = MaterialTheme.shapes.large,
                     colors = CardDefaults.cardColors(containerColor = pal.bg),
                     border = BorderStroke(1.5.dp, pal.accent.copy(alpha = 0.55f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(16f / 10f)
+                        .heightIn(min = 240.dp)
                 ) {
                     Column(
-                        modifier = Modifier.fillMaxSize().padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.fillMaxWidth().padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${activeIdx + 1} / ${slides.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = prefs.codeFont.fontFamily,
+                                color = pal.muted
+                            )
+                            Text(
+                                text = if (isUk) current.layout.labelUk else current.layout.labelEn,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = pal.muted
+                            )
+                        }
+
                         BasicTextField(
                             value = current.title,
                             onValueChange = { slides[activeIdx] = current.copy(title = it) },
@@ -1256,6 +1625,17 @@ fun SlideDeckEditorScreen(
                                 fontWeight = FontWeight.Bold
                             ),
                             cursorBrush = SolidColor(pal.accent),
+                            decorationBox = { inner ->
+                                Box(Modifier.fillMaxWidth()) {
+                                    if (current.title.isEmpty()) {
+                                        Text(
+                                            text = if (isUk) "Заголовок слайда..." else "Slide title...",
+                                            style = MaterialTheme.typography.headlineSmall.copy(color = pal.muted.copy(alpha = 0.6f))
+                                        )
+                                    }
+                                    inner()
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth()
                         )
 
@@ -1288,50 +1668,129 @@ fun SlideDeckEditorScreen(
                         }
 
                         if (isPro && current.layout == SlideLayout.TWO_COLUMN) {
-                            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 130.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
                                 BasicTextField(
                                     value = current.body,
                                     onValueChange = { slides[activeIdx] = current.copy(body = it) },
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = prefs.readerFont.fontFamily, color = pal.text),
                                     cursorBrush = SolidColor(pal.accent),
-                                    modifier = Modifier.weight(1f).fillMaxSize()
+                                    modifier = Modifier.weight(1f).heightIn(min = 120.dp)
                                 )
-                                Box(Modifier.width(1.dp).fillMaxSize().background(pal.accent.copy(alpha = 0.25f)))
+                                Box(Modifier.width(1.dp).heightIn(min = 120.dp).background(pal.accent.copy(alpha = 0.25f)))
                                 BasicTextField(
                                     value = current.rightColumnBody,
                                     onValueChange = { slides[activeIdx] = current.copy(rightColumnBody = it) },
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = prefs.readerFont.fontFamily, color = pal.text),
                                     cursorBrush = SolidColor(pal.accent),
-                                    modifier = Modifier.weight(1f).fillMaxSize()
+                                    modifier = Modifier.weight(1f).heightIn(min = 120.dp)
                                 )
                             }
                         } else {
-                            BasicTextField(
-                                value = current.body,
-                                onValueChange = { slides[activeIdx] = current.copy(body = it) },
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    fontFamily = prefs.readerFont.fontFamily,
-                                    fontStyle = if (isPro && current.layout == SlideLayout.QUOTE_HERO) FontStyle.Italic else FontStyle.Normal,
-                                    color = pal.text
-                                ),
-                                cursorBrush = SolidColor(pal.accent),
-                                modifier = Modifier.weight(1f).fillMaxWidth()
-                            )
+                            val slideBmp = if (current.imagePath.isNotBlank()) {
+                                rememberDecodedLocalBitmap(current.imagePath, maxDimPx = 1100)
+                            } else null
+
+                            val bodyField: @Composable (Modifier) -> Unit = { mod ->
+                                BasicTextField(
+                                    value = current.body,
+                                    onValueChange = { slides[activeIdx] = current.copy(body = it) },
+                                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                        fontFamily = prefs.readerFont.fontFamily,
+                                        lineHeight = 24.sp,
+                                        fontStyle = if (isPro && current.layout == SlideLayout.QUOTE_HERO) FontStyle.Italic else FontStyle.Normal,
+                                        color = pal.text
+                                    ),
+                                    cursorBrush = SolidColor(pal.accent),
+                                    decorationBox = { inner ->
+                                        Box(Modifier.fillMaxWidth()) {
+                                            if (current.body.isEmpty()) {
+                                                Text(
+                                                    text = if (isUk) "Текст або пункти слайда..." else "Slide text or bullets...",
+                                                    style = MaterialTheme.typography.bodyLarge.copy(color = pal.muted.copy(alpha = 0.6f))
+                                                )
+                                            }
+                                            inner()
+                                        }
+                                    },
+                                    modifier = mod.heightIn(min = 100.dp)
+                                )
+                            }
+
+                            if (slideBmp != null && viewport.sizeClass != ViewportClass.COMPACT) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    bodyField(Modifier.weight(1.1f))
+                                    Image(
+                                        bitmap = slideBmp.asImageBitmap(),
+                                        contentDescription = current.title,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .weight(0.9f)
+                                            .heightIn(min = 140.dp, max = 240.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                }
+                            } else {
+                                bodyField(Modifier.fillMaxWidth())
+                                if (slideBmp != null) {
+                                    Image(
+                                        bitmap = slideBmp.asImageBitmap(),
+                                        contentDescription = current.title,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 140.dp, max = 240.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                }
+                            }
                         }
                     }
                 }
 
-                // Slide Actions (Present, Reorder, Duplicate, Delete)
+                // Slide Actions (Present, Image, Reorder, Duplicate, Delete)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (isPro) {
+                    item {
+                        FilterChip(
+                            selected = true,
+                            onClick = { presentationMode = true },
+                            label = { Text(if (isUk) "Показ слайдів" else "Present") },
+                            leadingIcon = { Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp)) },
+                            modifier = Modifier.testTag("slide_present_chip")
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = current.imagePath.isNotBlank(),
+                            onClick = {
+                                slidePhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
+                            label = {
+                                Text(
+                                    if (current.imagePath.isNotBlank()) (if (isUk) "Змінити фото" else "Change Photo")
+                                    else (if (isUk) "+ Фото" else "+ Image")
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Filled.AddPhotoAlternate, null, Modifier.size(16.dp)) },
+                            modifier = Modifier.testTag("slide_add_image_btn")
+                        )
+                    }
+                    if (current.imagePath.isNotBlank()) {
                         item {
                             FilterChip(
-                                selected = true,
-                                onClick = { presentationMode = true },
-                                label = { Text(if (isUk) "Показ слайдів" else "Present") },
-                                leadingIcon = { Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp)) }
+                                selected = false,
+                                onClick = { slides[activeIdx] = current.copy(imagePath = "") },
+                                label = { Text(if (isUk) "Прибрати фото" else "Remove Photo") }
                             )
                         }
+                    }
+                    if (isPro) {
                         if (activeIdx > 0) {
                             item {
                                 FilterChip(
