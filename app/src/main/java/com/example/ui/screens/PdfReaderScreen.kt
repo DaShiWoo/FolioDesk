@@ -26,14 +26,16 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,6 +47,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -118,6 +121,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -125,6 +129,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -1095,8 +1100,14 @@ fun PdfViewerAnnotatorScreen(
                     )
                 }
             } else if (prefs.pdfScrollMode) {
-                // ===== CONTINUOUS VERTICAL SCROLL PDF VIEWER =====
-                Box(
+                // ===== CONTINUOUS VERTICAL SCROLL PDF VIEWER (NATIVE ZOOMED LAZYCOLUMN + HORIZONTAL SCROLL) =====
+                val horizontalScrollState = rememberScrollState()
+                LaunchedEffect(zoomScale) {
+                    if (zoomScale <= 1.02f && horizontalScrollState.value != 0) {
+                        horizontalScrollState.scrollTo(0)
+                    }
+                }
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(drawMode) {
@@ -1120,82 +1131,87 @@ fun PdfViewerAnnotatorScreen(
                                     do {
                                         val event = awaitPointerEvent()
                                         val pressed = event.changes.count { it.pressed }
-                                        if (pressed >= 2 || zoomScale > 1.05f) {
+                                        if (pressed >= 2) {
                                             val zChange = event.calculateZoom()
-                                            val pChange = event.calculatePan()
-                                            if (zChange != 1f || (zoomScale > 1.05f && kotlin.math.abs(pChange.x) > 0.5f)) {
-                                                val nextZoom = (zoomScale * zChange).coerceIn(1f, 3.5f)
-                                                zoomScale = nextZoom
-                                                panOffset = if (nextZoom > 1.02f) {
-                                                    Offset((panOffset.x + pChange.x).coerceIn(-750f, 750f), 0f)
-                                                } else Offset.Zero
-                                                if (pressed >= 2) {
-                                                    event.changes.forEach { it.consume() }
-                                                }
+                                            if (zChange != 1f) {
+                                                zoomScale = (zoomScale * zChange).coerceIn(1f, 3.5f)
+                                                if (zoomScale <= 1.02f) panOffset = Offset.Zero
                                             }
+                                            event.changes.forEach { it.consume() }
                                         }
                                     } while (event.changes.any { it.pressed })
                                 }
                             }
                         }
                 ) {
-                    LazyColumn(
-                        state = pdfScrollListState,
-                        userScrollEnabled = !drawMode,
-                        contentPadding = PaddingValues(horizontal = if (chromeVisible) 8.dp else 4.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    val zoomedWidth = maxWidth * zoomScale
+                    val highResTier = zoomScale > 1.35f
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer(
-                                scaleX = zoomScale,
-                                scaleY = zoomScale,
-                                translationX = panOffset.x
+                            .horizontalScroll(
+                                state = horizontalScrollState,
+                                enabled = !drawMode && zoomScale > 1.02f
                             )
-                            .testTag("pdf_scroll_list")
                     ) {
-                        itemsIndexed(virtualPages, key = { _, vp -> vp.virtualIndex }) { _, vPage ->
-                            val cacheKey = "${vPage.virtualIndex}_${prefs.pdfAutoCropMargins}_$bitmapCacheEpoch"
-                            var itemBmp by remember(cacheKey) { mutableStateOf(bitmapCache.get(cacheKey)) }
-                            LaunchedEffect(cacheKey, rendererHolder) {
-                                val existing = bitmapCache.get(cacheKey)
-                                if (existing != null) {
-                                    itemBmp = existing
-                                    return@LaunchedEffect
-                                }
-                                val renderer = rendererHolder?.second ?: return@LaunchedEffect
-                                val targetW = if (viewport.isLandscape) 1440 else 1200
-                                val rendered = withContext(Dispatchers.IO) {
-                                    pdfRenderMutex.withLock {
-                                        PdfSmartEngine.renderVirtualPageBitmap(
-                                            renderer = renderer,
-                                            vPage = vPage,
-                                            autoCropMargins = prefs.pdfAutoCropMargins,
-                                            targetWidthPx = targetW
-                                        )
+                        LazyColumn(
+                            state = pdfScrollListState,
+                            userScrollEnabled = !drawMode,
+                            contentPadding = PaddingValues(horizontal = if (chromeVisible) 8.dp else 4.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .width(zoomedWidth)
+                                .fillMaxHeight()
+                                .testTag("pdf_scroll_list")
+                        ) {
+                            itemsIndexed(virtualPages, key = { _, vp -> vp.virtualIndex }) { _, vPage ->
+                                val resTag = if (highResTier) "hi" else "std"
+                                val cacheKey = "${vPage.virtualIndex}_${prefs.pdfAutoCropMargins}_${bitmapCacheEpoch}_$resTag"
+                                var itemBmp by remember(cacheKey) { mutableStateOf(bitmapCache.get(cacheKey)) }
+                                LaunchedEffect(cacheKey, rendererHolder) {
+                                    val existing = bitmapCache.get(cacheKey)
+                                    if (existing != null) {
+                                        itemBmp = existing
+                                        return@LaunchedEffect
+                                    }
+                                    val renderer = rendererHolder?.second ?: return@LaunchedEffect
+                                    val targetW = when {
+                                        highResTier -> 2048
+                                        viewport.isLandscape -> 1440
+                                        else -> 1200
+                                    }
+                                    val rendered = withContext(Dispatchers.IO) {
+                                        pdfRenderMutex.withLock {
+                                            PdfSmartEngine.renderVirtualPageBitmap(
+                                                renderer = renderer,
+                                                vPage = vPage,
+                                                autoCropMargins = prefs.pdfAutoCropMargins,
+                                                targetWidthPx = targetW
+                                            )
+                                        }
+                                    }
+                                    if (rendered != null) {
+                                        bitmapCache.put(cacheKey, rendered)
+                                        itemBmp = rendered
                                     }
                                 }
-                                if (rendered != null) {
-                                    bitmapCache.put(cacheKey, rendered)
-                                    itemBmp = rendered
+
+                                val pageAspect = if (itemBmp != null) {
+                                    (itemBmp!!.width.toFloat() / itemBmp!!.height.coerceAtLeast(1).toFloat()).coerceIn(0.42f, 2.5f)
+                                } else {
+                                    vPage.aspectRatio
                                 }
-                            }
 
-                            val pageAspect = if (itemBmp != null) {
-                                (itemBmp!!.width.toFloat() / itemBmp!!.height.coerceAtLeast(1).toFloat()).coerceIn(0.42f, 2.5f)
-                            } else {
-                                vPage.aspectRatio
-                            }
-
-                            Card(
-                                shape = RoundedCornerShape(10.dp),
-                                colors = CardDefaults.cardColors(containerColor = Color.White),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(pageAspect)
-                                    .testTag("pdf_scroll_page_${vPage.virtualIndex}")
-                            ) {
+                                Card(
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(pageAspect)
+                                        .testTag("pdf_scroll_page_${vPage.virtualIndex}")
+                                ) {
                                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                     val bmp = itemBmp
                                     if (bmp == null) {
@@ -1310,6 +1326,7 @@ fun PdfViewerAnnotatorScreen(
                             }
                         }
                     }
+                    }
 
                     // Reset zoom pill when zoomed
                     if (zoomScale > 1.08f) {
@@ -1368,9 +1385,11 @@ fun PdfViewerAnnotatorScreen(
                         )
                     }
                 } else if (bmp != null) {
+                    var pagedContainerSize by remember { mutableStateOf(IntSize.Zero) }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .onSizeChanged { pagedContainerSize = it }
                             .padding(if (chromeVisible) 6.dp else 0.dp)
                             .graphicsLayer(
                                 scaleX = zoomScale,
@@ -1405,11 +1424,57 @@ fun PdfViewerAnnotatorScreen(
                                                 }
                                             )
                                         }
-                                        .pointerInput(currentVirtualIdx) {
-                                            detectTransformGestures { _, pan, zoom, _ ->
-                                                val newZoom = (zoomScale * zoom).coerceIn(1f, 4f)
-                                                zoomScale = newZoom
-                                                panOffset = if (newZoom > 1.02f) panOffset + pan else Offset.Zero
+                                        .pointerInput(currentVirtualIdx, totalVirtual) {
+                                            awaitEachGesture {
+                                                var swipeDx = 0f
+                                                var swipeDy = 0f
+                                                var wasPinching = false
+                                                do {
+                                                    val event = awaitPointerEvent()
+                                                    val pressed = event.changes.count { it.pressed }
+                                                    if (pressed >= 2) {
+                                                        wasPinching = true
+                                                        val zoom = event.calculateZoom()
+                                                        val pan = event.calculatePan()
+                                                        val newZoom = (zoomScale * zoom).coerceIn(1f, 4f)
+                                                        zoomScale = newZoom
+                                                        val maxX = (pagedContainerSize.width * (newZoom - 1f)) / 2f
+                                                        val maxY = (pagedContainerSize.height * (newZoom - 1f)) / 2f
+                                                        panOffset = if (newZoom > 1.02f) {
+                                                            Offset(
+                                                                (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                                                (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                                            )
+                                                        } else Offset.Zero
+                                                        event.changes.forEach { it.consume() }
+                                                    } else if (pressed == 1 && !wasPinching) {
+                                                        val pan = event.calculatePan()
+                                                        if (zoomScale > 1.04f) {
+                                                            val maxX = (pagedContainerSize.width * (zoomScale - 1f)) / 2f
+                                                            val maxY = (pagedContainerSize.height * (zoomScale - 1f)) / 2f
+                                                            panOffset = Offset(
+                                                                (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                                                (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                                            )
+                                                            if (kotlin.math.abs(pan.x) > 0.5f || kotlin.math.abs(pan.y) > 0.5f) {
+                                                                event.changes.forEach { it.consume() }
+                                                            }
+                                                        } else {
+                                                            swipeDx += pan.x
+                                                            swipeDy += pan.y
+                                                        }
+                                                    }
+                                                } while (event.changes.any { it.pressed })
+
+                                                if (!wasPinching && zoomScale <= 1.04f) {
+                                                    if (kotlin.math.abs(swipeDx) > 85f && kotlin.math.abs(swipeDx) > kotlin.math.abs(swipeDy) * 1.25f) {
+                                                        if (swipeDx < 0f && currentVirtualIdx < totalVirtual - 1) {
+                                                            currentVirtualIdx++
+                                                        } else if (swipeDx > 0f && currentVirtualIdx > 0) {
+                                                            currentVirtualIdx--
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                 } else Modifier

@@ -397,7 +397,7 @@ fun main() {
         )
     }
 
-    private fun officeMediaDir(docId: String): File =
+    fun officeMediaDir(docId: String): File =
         File(File(context.filesDir, "office_media"), docId).apply { if (!exists()) mkdirs() }
 
     fun getCbzCacheDir(docId: String): File =
@@ -430,7 +430,7 @@ fun main() {
             DocumentFormat.DOC -> if (OfficeDocumentEngine.isZipArchive(file)) {
                 OfficeDocumentEngine.readDocxFile(file, mediaDir)
             } else {
-                com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file)
+                com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file, mediaDir)
             }
             DocumentFormat.ODT -> file.inputStream().use { OfficeDocumentEngine.readOdt(it) }
             DocumentFormat.RTF -> OfficeDocumentEngine.readRtf(file.readText(Charsets.UTF_8))
@@ -498,10 +498,44 @@ fun main() {
             DocumentFormat.PPT -> if (OfficeDocumentEngine.isZipArchive(file)) {
                 OfficeDocumentEngine.readPptxFile(file, mediaDir)
             } else {
-                com.example.engine.LegacyAndArchiveFormatEngine.readLegacyPpt(file)
+                com.example.engine.LegacyAndArchiveFormatEngine.readLegacyPpt(file, mediaDir)
             }
             else -> OfficeDocumentEngine.readPptxFile(file, mediaDir)
         }
+    }
+
+    suspend fun loadPresentationOriginalHtml(
+        doc: DocumentEntity,
+        singleSlideIndex: Int? = null,
+        isDarkUi: Boolean = false
+    ): String = withContext(Dispatchers.IO) {
+        val file = File(doc.localPath)
+        val mediaDir = officeMediaDir(doc.id)
+        com.example.engine.PptxHeavyHtmlEngine.buildPresentationHtml(
+            file = file,
+            mediaOutputDir = mediaDir,
+            singleSlideIndex = singleSlideIndex,
+            isDarkUi = isDarkUi,
+            fallbackTitle = doc.title.substringBeforeLast('.')
+        )
+    }
+
+    suspend fun loadWordOriginalHtml(
+        doc: DocumentEntity,
+        isDarkUi: Boolean = false,
+        fontProfile: com.example.engine.DocumentFontProfile? = null,
+        customFontPath: String? = null
+    ): String = withContext(Dispatchers.IO) {
+        val file = File(doc.localPath)
+        val mediaDir = officeMediaDir(doc.id)
+        com.example.engine.WordHeavyHtmlEngine.buildWordDocumentHtml(
+            file = file,
+            mediaOutputDir = mediaDir,
+            isDarkUi = isDarkUi,
+            fontProfile = fontProfile,
+            customFontPath = customFontPath,
+            fallbackTitle = doc.title.substringBeforeLast('.')
+        )
     }
 
     suspend fun saveSlideDeck(doc: DocumentEntity, deck: SlideDeckData) = withContext(Dispatchers.IO) {
@@ -582,7 +616,7 @@ fun main() {
             DocumentFormat.MOBI -> com.example.engine.LegacyAndArchiveFormatEngine.parseMobi(file, doc.title)
             DocumentFormat.DJVU -> com.example.engine.LegacyAndArchiveFormatEngine.parseDjvu(file, doc.title)
             DocumentFormat.DOCX -> EbookAndPdfEngine.fromRichBlocks(doc.title, OfficeDocumentEngine.readDocxFile(file, officeMediaDir(doc.id)))
-            DocumentFormat.DOC -> EbookAndPdfEngine.fromRichBlocks(doc.title, com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file))
+            DocumentFormat.DOC -> EbookAndPdfEngine.fromRichBlocks(doc.title, com.example.engine.LegacyAndArchiveFormatEngine.readLegacyDoc(file, officeMediaDir(doc.id)))
             DocumentFormat.ODT -> EbookAndPdfEngine.fromRichBlocks(doc.title, file.inputStream().use { OfficeDocumentEngine.readOdt(it) })
             DocumentFormat.RTF -> EbookAndPdfEngine.fromRichBlocks(doc.title, OfficeDocumentEngine.readRtf(file.readText(Charsets.UTF_8)))
             else -> EbookAndPdfEngine.fromTextOrMarkdown(doc.title, format, file.readText(Charsets.UTF_8))

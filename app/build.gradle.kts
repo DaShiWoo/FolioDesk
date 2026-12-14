@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.foliodesk.mrxqvk"
     minSdk = 24
     targetSdk = 36
-    versionCode = 2
-    versionName = "2.0"
+    versionCode = 3
+    versionName = "3.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -67,6 +67,18 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  packaging {
+    resources {
+      excludes += setOf(
+        "META-INF/LICENSE",
+        "META-INF/LICENSE.txt",
+        "META-INF/NOTICE",
+        "META-INF/NOTICE.txt",
+        "META-INF/DEPENDENCIES",
+        "META-INF/INDEX.LIST"
+      )
+    }
   }
 }
 
@@ -124,6 +136,9 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.play.app.update)
   implementation(libs.play.app.update.ktx)
+  implementation(libs.apache.poi)
+  implementation(libs.apache.poi.scratchpad)
+  implementation(libs.androidx.webkit)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

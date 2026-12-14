@@ -41,6 +41,7 @@ object LegacyAndArchiveFormatEngine {
 
     fun detectOle2Format(file: File): com.example.domain.DocumentFormat? {
         if (!isOle2Binary(file)) return null
+        ApachePoiLegacyEngine.detectOle2StreamFormat(file)?.let { return it }
         return runCatching {
             val ole = Ole2Container(file.readBytes())
             when {
@@ -185,10 +186,10 @@ object LegacyAndArchiveFormatEngine {
     // 2. LEGACY WORD (.doc) PARSER
     // =========================================================================
 
-    fun readLegacyDoc(file: File): List<RichBlock> {
+    fun readLegacyDoc(file: File, mediaOutputDir: File? = null): List<RichBlock> {
         if (!file.exists()) return listOf(RichBlock(text = ""))
         if (OfficeDocumentEngine.isZipArchive(file)) {
-            return file.inputStream().use { OfficeDocumentEngine.readDocx(it) }
+            return OfficeDocumentEngine.readDocxFile(file, mediaOutputDir)
         }
         val bytes = runCatching { file.readBytes() }.getOrElse { return listOf(RichBlock(text = "")) }
         val headText = OfficeDocumentEngine.decodeTextBytes(bytes.copyOfRange(0, min(bytes.size, 2048)))
@@ -205,7 +206,8 @@ object LegacyAndArchiveFormatEngine {
         if ("<html" in headSample || "<!doctype html" in headSample || "<body" in headSample ||
             "mime-version:" in headSample || "content-type: text/html" in headSample
         ) {
-            return OfficeDocumentEngine.parseHtmlToRichBlocks(OfficeDocumentEngine.decodeTextBytes(bytes))
+            val decoded = OfficeDocumentEngine.decodeTextBytes(bytes)
+            return OfficeDocumentEngine.parseHtmlToRichBlocks(decodeQuotedPrintableIfMhtml(decoded))
         }
 
         val isBinaryOle2 = isOle2Binary(file)
@@ -216,10 +218,17 @@ object LegacyAndArchiveFormatEngine {
             if (textLines.isNotEmpty()) return textLines.map { RichBlock(text = it) }
         }
 
+        // Primary industrial parser: Apache POI HWPFDocument / HWPFOldDocument (tables, styles, images, fields)
+        ApachePoiLegacyEngine.readDocBlocks(file, mediaOutputDir)?.let { poiBlocks ->
+            if (poiBlocks.any { it.text.isNotBlank() || it.kind == BlockKind.IMAGE || it.kind == BlockKind.TABLE }) {
+                return poiBlocks
+            }
+        }
+
         val extractedText = runCatching {
             val ole = Ole2Container(bytes)
             val wordDoc = ole.getStream("WordDocument") ?: return@runCatching ""
-            if (wordDoc.size < 512) return@runCatching ""
+            if (wordDoc.size < 64) return@runCatching ""
             val wbb = ByteBuffer.wrap(wordDoc).order(ByteOrder.LITTLE_ENDIAN)
             val flags = wbb.getShort(10).toInt() and 0xFFFF
             val use1Table = (flags and 0x0200) != 0
@@ -233,31 +242,56 @@ object LegacyAndArchiveFormatEngine {
                 extractDocPieceTable(wordDoc, tableStream, fcClx, lcbClx)
             } else ""
 
-            if (pieceText.length >= 20) pieceText
-            else extractReadableRunsFromBinary(wordDoc)
+            val cleanedPiece = ApachePoiLegacyEngine.cleanWordText(pieceText)
+            if (cleanedPiece.count { it.isLetterOrDigit() } >= 8) {
+                cleanedPiece
+            } else {
+                // Word 6.0 / 95 contiguous fcMin..fcMac range fallback
+                val fcMin = if (wordDoc.size >= 32) wbb.getInt(0x0018) else 0
+                val fcMac = if (wordDoc.size >= 32) wbb.getInt(0x001C) else 0
+                val oldRangeText = if (fcMin in 256 until fcMac && fcMac <= wordDoc.size) {
+                    String(wordDoc, fcMin, fcMac - fcMin, CP1251)
+                } else ""
+                val cleanedOld = ApachePoiLegacyEngine.cleanWordText(oldRangeText)
+                if (cleanedOld.count { it.isLetterOrDigit() } >= 8) cleanedOld
+                else extractReadableRunsFromBinary(wordDoc)
+            }
         }.getOrElse {
             extractReadableRunsFromBinary(bytes)
         }
 
-        val cleaned = extractedText
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .replace("\u0007", " | ")
-            .replace(Regex("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]"), "")
-            .trim()
-
+        val cleaned = ApachePoiLegacyEngine.cleanWordText(extractedText)
         val paragraphs = cleaned.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
         if (paragraphs.isEmpty()) return listOf(RichBlock(text = ""))
 
         return paragraphs.mapIndexed { idx, p ->
-            when {
-                idx == 0 && p.length < 90 -> RichBlock(kind = BlockKind.H1, text = p)
-                p.contains(" | ") && p.count { it == '|' } >= 2 -> {
-                    RichBlock(kind = BlockKind.PARAGRAPH, text = p)
-                }
-                else -> RichBlock(kind = BlockKind.PARAGRAPH, text = p)
-            }
+            RichBlock(
+                kind = if (idx == 0 && p.length < 90) BlockKind.H1 else BlockKind.PARAGRAPH,
+                text = p
+            )
         }
+    }
+
+    private fun decodeQuotedPrintableIfMhtml(raw: String): String {
+        if (!raw.contains("Content-Transfer-Encoding: quoted-printable", ignoreCase = true)) return raw
+        val cleaned = raw.replace("=\r\n", "").replace("=\n", "")
+        val out = ByteArrayOutputStream(cleaned.length)
+        var i = 0
+        while (i < cleaned.length) {
+            val ch = cleaned[i]
+            if (ch == '=' && i + 2 < cleaned.length) {
+                val hex = cleaned.substring(i + 1, i + 3)
+                val b = hex.toIntOrNull(16)
+                if (b != null) {
+                    out.write(b)
+                    i += 3
+                    continue
+                }
+            }
+            out.write(ch.code and 0xFF)
+            i++
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
     }
 
     private fun extractDocPieceTable(wordDoc: ByteArray, tableStream: ByteArray, fcClx: Int, lcbClx: Int): String {
@@ -323,11 +357,12 @@ object LegacyAndArchiveFormatEngine {
             return WorkbookData(listOf(SheetData("Sheet1", List(6) { List(4) { "" } })))
         }
         if (!isOle2Binary(file)) {
-            val rawText = String(bytes, Charsets.UTF_8)
+            val rawText = OfficeDocumentEngine.decodeTextBytes(bytes)
             parseHtmlOrXmlSpreadsheet(rawText)?.let { return it }
-            // Some .xls exports are actually tab-separated text or CSV
             return OfficeDocumentEngine.readCsv(rawText)
         }
+
+        ApachePoiLegacyEngine.readXlsWorkbook(file)?.let { return it }
 
         return runCatching {
             val ole = Ole2Container(bytes)
@@ -642,10 +677,10 @@ object LegacyAndArchiveFormatEngine {
     // 4. LEGACY POWERPOINT (.ppt) PARSER
     // =========================================================================
 
-    fun readLegacyPpt(file: File): SlideDeckData {
+    fun readLegacyPpt(file: File, mediaOutputDir: File? = null): SlideDeckData {
         if (!file.exists()) return SlideDeckData(listOf(SlideItem(title = "Slide 1", body = "")))
         if (OfficeDocumentEngine.isZipArchive(file)) {
-            return file.inputStream().use { OfficeDocumentEngine.readPptx(it) }
+            return OfficeDocumentEngine.readPptxFile(file, mediaOutputDir)
         }
         val bytes = runCatching { file.readBytes() }.getOrElse {
             return SlideDeckData(listOf(SlideItem(title = "Slide 1", body = "")))
@@ -670,7 +705,7 @@ object LegacyAndArchiveFormatEngine {
                     if (recLen < 0 || bodyStart + recLen > end) break
 
                     when {
-                        recType == 0x03F3 || recType == 0x03EE -> { // SlidePersistAtom / SlideContainer -> new slide boundary
+                        recType == 0x03F3 || recType == 0x03EE -> { // SlidePersistAtom / SlideContainer
                             if (currentSlideTexts.isNotEmpty()) {
                                 slidesTexts.add(currentSlideTexts)
                                 currentSlideTexts = mutableListOf()
@@ -679,15 +714,15 @@ object LegacyAndArchiveFormatEngine {
                         }
                         recType == 0x0FA0 -> { // TextCharsAtom (UTF-16LE)
                             val txt = String(pptStream, bodyStart, recLen, Charsets.UTF_16LE)
-                                .replace('\r', '\n').trim()
+                                .replace('\r', '\n').replace('\u000B', '\n').trim()
                             if (txt.isNotBlank()) currentSlideTexts.add(txt)
                         }
                         recType == 0x0FA8 -> { // TextBytesAtom (CP1251/WinAnsi)
                             val txt = String(pptStream, bodyStart, recLen, CP1251)
-                                .replace('\r', '\n').trim()
+                                .replace('\r', '\n').replace('\u000B', '\n').trim()
                             if (txt.isNotBlank()) currentSlideTexts.add(txt)
                         }
-                        ver == 0x0F -> { // Container record: recurse into children
+                        ver == 0x0F -> {
                             walk(bodyStart, bodyStart + recLen)
                         }
                     }
@@ -697,16 +732,66 @@ object LegacyAndArchiveFormatEngine {
             walk(0, pptStream.size)
             if (currentSlideTexts.isNotEmpty()) slidesTexts.add(currentSlideTexts)
 
+            val extractedPics = if (mediaOutputDir != null) {
+                extractPptPictures(ole.getStream("Pictures"), mediaOutputDir)
+            } else emptyList()
+
             val items = slidesTexts.mapIndexed { idx, chunks ->
+                val img = extractedPics.getOrNull(idx).orEmpty()
                 SlideItem(
                     title = chunks.firstOrNull()?.lineSequence()?.firstOrNull()?.take(120) ?: "Slide ${idx + 1}",
-                    body = chunks.drop(1).joinToString("\n\n")
+                    body = chunks.drop(1).joinToString("\n\n"),
+                    imagePath = img,
+                    extraImagePaths = if (img.isNotBlank()) listOf(img) else emptyList()
                 )
             }
-            SlideDeckData(items.ifEmpty { listOf(SlideItem(title = file.nameWithoutExtension, body = "")) })
+            SlideDeckData(items.ifEmpty {
+                val fallbackRuns = extractReadableRunsFromBinary(pptStream)
+                if (fallbackRuns.isNotBlank()) listOf(SlideItem(title = file.nameWithoutExtension, body = fallbackRuns))
+                else listOf(SlideItem(title = file.nameWithoutExtension, body = ""))
+            })
         }.getOrElse {
             SlideDeckData(listOf(SlideItem(title = file.nameWithoutExtension, body = "")))
         }
+    }
+
+    private fun extractPptPictures(stream: ByteArray?, outputDir: File): List<String> {
+        if (stream == null || stream.size < 25) return emptyList()
+        outputDir.mkdirs()
+        val paths = mutableListOf<String>()
+        val bb = ByteBuffer.wrap(stream).order(ByteOrder.LITTLE_ENDIAN)
+        var pos = 0
+        var idx = 0
+        while (pos + 8 <= stream.size && idx < 40) {
+            val verInst = bb.getShort(pos).toInt() and 0xFFFF
+            val inst = verInst shr 4
+            val recType = bb.getShort(pos + 2).toInt() and 0xFFFF
+            val recLen = bb.getInt(pos + 4)
+            val bodyStart = pos + 8
+            if (recLen <= 0 || bodyStart + recLen > stream.size) break
+
+            val ext = when (recType) {
+                0xF01D -> "jpg"
+                0xF01E -> "png"
+                0xF01F -> "bmp"
+                else -> null
+            }
+            if (ext != null) {
+                // Header before raw image bytes: 16-byte UID + (16 extra bytes if secondary UID bit set) + 1 byte tag
+                val hasTwoUids = (inst == 0x46B || inst == 0x6E1 || inst == 0x6E3 || inst == 0x7A9)
+                val skip = (if (hasTwoUids) 33 else 17)
+                if (skip < recLen) {
+                    val imgBytes = stream.copyOfRange(bodyStart + skip, bodyStart + recLen)
+                    val out = File(outputDir, "ppt_pic_${idx++}_${imgBytes.size}.$ext")
+                    runCatching {
+                        if (!out.exists()) out.writeBytes(imgBytes)
+                        paths.add(out.absolutePath)
+                    }
+                }
+            }
+            pos = bodyStart + recLen
+        }
+        return paths
     }
 
     // =========================================================================

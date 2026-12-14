@@ -10,8 +10,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,8 +69,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.DocumentEntity
@@ -365,9 +369,11 @@ fun CbzComicReaderScreen(
                 else -> {
                     val bmp = currentBitmap
                     if (bmp != null) {
+                        var containerSize by remember { mutableStateOf(IntSize.Zero) }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .onSizeChanged { containerSize = it }
                                 .graphicsLayer(
                                     scaleX = zoomScale,
                                     scaleY = zoomScale,
@@ -405,11 +411,58 @@ fun CbzComicReaderScreen(
                                         }
                                     )
                                 }
-                                .pointerInput(currentPageIdx) {
-                                    detectTransformGestures { _, pan, zoom, _ ->
-                                        val nextZoom = (zoomScale * zoom).coerceIn(1f, 4f)
-                                        zoomScale = nextZoom
-                                        panOffset = if (nextZoom > 1.02f) panOffset + pan else Offset.Zero
+                                .pointerInput(currentPageIdx, pageFiles.size, rtlMangaMode) {
+                                    awaitEachGesture {
+                                        var swipeDx = 0f
+                                        var swipeDy = 0f
+                                        var wasPinching = false
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val pressed = event.changes.count { it.pressed }
+                                            if (pressed >= 2) {
+                                                wasPinching = true
+                                                val zoom = event.calculateZoom()
+                                                val pan = event.calculatePan()
+                                                val nextZoom = (zoomScale * zoom).coerceIn(1f, 4f)
+                                                zoomScale = nextZoom
+                                                val maxX = (containerSize.width * (nextZoom - 1f)) / 2f
+                                                val maxY = (containerSize.height * (nextZoom - 1f)) / 2f
+                                                panOffset = if (nextZoom > 1.02f) {
+                                                    Offset(
+                                                        (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                                        (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                                    )
+                                                } else Offset.Zero
+                                                event.changes.forEach { it.consume() }
+                                            } else if (pressed == 1 && !wasPinching) {
+                                                val pan = event.calculatePan()
+                                                if (zoomScale > 1.04f) {
+                                                    val maxX = (containerSize.width * (zoomScale - 1f)) / 2f
+                                                    val maxY = (containerSize.height * (zoomScale - 1f)) / 2f
+                                                    panOffset = Offset(
+                                                        (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                                        (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                                    )
+                                                    if (kotlin.math.abs(pan.x) > 0.5f || kotlin.math.abs(pan.y) > 0.5f) {
+                                                        event.changes.forEach { it.consume() }
+                                                    }
+                                                } else {
+                                                    swipeDx += pan.x
+                                                    swipeDy += pan.y
+                                                }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+
+                                        if (!wasPinching && zoomScale <= 1.04f) {
+                                            if (kotlin.math.abs(swipeDx) > 85f && kotlin.math.abs(swipeDx) > kotlin.math.abs(swipeDy) * 1.25f) {
+                                                val goNext = if (rtlMangaMode) swipeDx > 0f else swipeDx < 0f
+                                                if (goNext && currentPageIdx < pageFiles.lastIndex) {
+                                                    currentPageIdx++
+                                                } else if (!goNext && currentPageIdx > 0) {
+                                                    currentPageIdx--
+                                                }
+                                            }
+                                        }
                                     }
                                 },
                             contentAlignment = Alignment.Center
@@ -421,6 +474,26 @@ fun CbzComicReaderScreen(
                                 colorFilter = colorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
+                        }
+                        if (zoomScale > 1.08f) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(10.dp)
+                                    .clickable {
+                                        zoomScale = 1f
+                                        panOffset = Offset.Zero
+                                    }
+                            ) {
+                                Text(
+                                    text = "${String.format(java.util.Locale.US, "%.1fx", zoomScale)} ✕",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
                         }
                     } else {
                         CircularProgressIndicator()

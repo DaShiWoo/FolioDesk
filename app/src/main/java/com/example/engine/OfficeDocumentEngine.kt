@@ -274,7 +274,7 @@ object OfficeDocumentEngine {
         }
     }
 
-    private fun readDocxFromEntries(entries: Map<String, ByteArray>, mediaOutputDir: File? = null): List<RichBlock> {
+    internal fun readDocxFromEntries(entries: Map<String, ByteArray>, mediaOutputDir: File? = null): List<RichBlock> {
         val rootRels = parseRelationshipsFull(findTextEntry(entries, "_rels/.rels"))
         val contentTypesXml = findTextEntry(entries, "[Content_Types].xml").orEmpty()
         val mainDocFromCt = Regex(

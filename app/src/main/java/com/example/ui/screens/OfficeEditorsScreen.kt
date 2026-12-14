@@ -75,6 +75,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.ViewAgenda
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -141,6 +142,7 @@ import com.example.engine.SlideVisualElement
 import com.example.engine.SlideVisualKind
 import com.example.ui.components.DocAiModalSheet
 import com.example.ui.components.HighlightDot
+import com.example.ui.components.OfficeHtmlWebView
 import com.example.ui.components.OfficeModeTogglePill
 import com.example.ui.components.TypographyAndThemeSheet
 import com.example.ui.i18n.AppLanguage
@@ -188,6 +190,8 @@ private fun parseColorHex(hex: String): Color? {
 
 // ===================== 1. WORD / RICH DOC EDITOR (.docx / .odt / .rtf) =====================
 
+private enum class WordViewMode { ORIGINAL, EDITOR }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WordRichEditorScreen(
@@ -200,7 +204,6 @@ fun WordRichEditorScreen(
     onOpenInReader: () -> Unit,
     onBack: () -> Unit
 ) {
-    BackHandler(onBack = onBack)
     val strings = LocalAppStrings.current
     val folioColors = LocalFolioColors.current
     val viewport = LocalViewportMetrics.current
@@ -208,6 +211,7 @@ fun WordRichEditorScreen(
     val listState = rememberLazyListState()
     val isUk = prefs.language == AppLanguage.UK
     val isPro = prefs.officeProMode
+    val isDarkUi = MaterialTheme.colorScheme.background.luminance() < 0.45f
 
     val blocks = remember(doc.id) { mutableStateListOf<RichBlock>() }
     val undoStack = remember(doc.id) { mutableStateListOf<List<RichBlock>>() }
@@ -216,6 +220,12 @@ fun WordRichEditorScreen(
     val customFonts by viewModel.customImportedFonts.collectAsStateWithLifecycle()
     var isLoading by remember(doc.id) { mutableStateOf(true) }
     var selectedIdx by remember(doc.id) { mutableIntStateOf(0) }
+    var viewMode by remember(doc.id) { mutableStateOf(WordViewMode.ORIGINAL) }
+    var hasUnsavedEdits by remember(doc.id) { mutableStateOf(false) }
+    var htmlVersion by remember(doc.id) { mutableIntStateOf(0) }
+    var originalHtml by remember(doc.id) { mutableStateOf("") }
+    var isLoadingHtml by remember(doc.id) { mutableStateOf(true) }
+
     var showFontSheet by remember { mutableStateOf(false) }
     var showAiSheet by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
@@ -242,6 +252,7 @@ fun WordRichEditorScreen(
                         blocks.add(insertPos, RichBlock(kind = BlockKind.IMAGE, imagePath = localPath, align = BlockAlign.CENTER))
                         selectedIdx = insertPos
                     }
+                    hasUnsavedEdits = true
                     replaceImageBlockIdx = -1
                     viewModel.postMessage(if (isUk) "Зображення додано в документ" else "Image added to document")
                 }.onFailure {
@@ -260,7 +271,26 @@ fun WordRichEditorScreen(
         docFontProfile = viewModel.repository.loadDocumentFontProfile(doc)
         undoStack.clear()
         redoStack.clear()
+        hasUnsavedEdits = false
         isLoading = false
+    }
+
+    LaunchedEffect(
+        doc.id,
+        htmlVersion,
+        isDarkUi,
+        docFontProfile,
+        prefs.useDocumentEmbeddedFont,
+        prefs.customImportedFontPath
+    ) {
+        isLoadingHtml = true
+        originalHtml = viewModel.repository.loadWordOriginalHtml(
+            doc = doc,
+            isDarkUi = isDarkUi,
+            fontProfile = if (prefs.useDocumentEmbeddedFont) docFontProfile else null,
+            customFontPath = prefs.customImportedFontPath
+        )
+        isLoadingHtml = false
     }
 
     val activeRichFontFamily = remember(prefs.useDocumentEmbeddedFont, prefs.customImportedFontPath, prefs.readerFont, docFontProfile, customFonts) {
@@ -279,18 +309,39 @@ fun WordRichEditorScreen(
         undoStack.add(blocks.toList())
         if (undoStack.size > 30) undoStack.removeAt(0)
         redoStack.clear()
+        hasUnsavedEdits = true
     }
 
-    fun saveNow() {
+    fun saveNow(showToast: Boolean = true) {
         scope.launch {
             viewModel.repository.saveRichBlocks(doc, blocks.toList())
-            viewModel.postMessage(strings.saved)
+            hasUnsavedEdits = false
+            htmlVersion++
+            if (showToast) viewModel.postMessage(strings.saved)
         }
+    }
+
+    fun switchWordMode(target: WordViewMode) {
+        if (target == WordViewMode.ORIGINAL && hasUnsavedEdits) {
+            scope.launch {
+                viewModel.repository.saveRichBlocks(doc, blocks.toList())
+                hasUnsavedEdits = false
+                htmlVersion++
+                viewMode = target
+            }
+        } else {
+            viewMode = target
+        }
+    }
+
+    BackHandler {
+        if (hasUnsavedEdits) saveNow(showToast = false)
+        onBack()
     }
 
     fun updateSelected(recordUndo: Boolean = true, transform: (RichBlock) -> RichBlock) {
         if (selectedIdx in blocks.indices) {
-            if (recordUndo) pushUndoSnapshot()
+            if (recordUndo) pushUndoSnapshot() else hasUnsavedEdits = true
             blocks[selectedIdx] = transform(blocks[selectedIdx])
         }
     }
@@ -309,7 +360,10 @@ fun WordRichEditorScreen(
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     navigationIcon = {
-                        IconButton(onClick = { saveNow(); onBack() }) {
+                        IconButton(onClick = {
+                            if (hasUnsavedEdits) saveNow(showToast = false)
+                            onBack()
+                        }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.cancel)
                         }
                     },
@@ -340,19 +394,51 @@ fun WordRichEditorScreen(
                                 DropdownMenuItem(
                                     text = { Text(strings.openInReader) },
                                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, null) },
-                                    onClick = { showExportMenu = false; saveNow(); onOpenInReader() }
+                                    onClick = { showExportMenu = false; if (hasUnsavedEdits) saveNow(false); onOpenInReader() }
                                 )
-                                DropdownMenuItem(text = { Text("Word (.docx)") }, onClick = { showExportMenu = false; saveNow(); onExportRequest("docx") })
-                                DropdownMenuItem(text = { Text(strings.exportPdf) }, onClick = { showExportMenu = false; saveNow(); onExportRequest("pdf") })
-                                DropdownMenuItem(text = { Text(strings.exportMd) }, onClick = { showExportMenu = false; saveNow(); onExportRequest("md") })
-                                DropdownMenuItem(text = { Text(strings.exportTxt) }, onClick = { showExportMenu = false; saveNow(); onExportRequest("txt") })
+                                DropdownMenuItem(text = { Text("Word (.docx)") }, onClick = { showExportMenu = false; if (hasUnsavedEdits) saveNow(false); onExportRequest("docx") })
+                                DropdownMenuItem(text = { Text(strings.exportPdf) }, onClick = { showExportMenu = false; if (hasUnsavedEdits) saveNow(false); onExportRequest("pdf") })
+                                DropdownMenuItem(text = { Text(strings.exportMd) }, onClick = { showExportMenu = false; if (hasUnsavedEdits) saveNow(false); onExportRequest("md") })
+                                DropdownMenuItem(text = { Text(strings.exportTxt) }, onClick = { showExportMenu = false; if (hasUnsavedEdits) saveNow(false); onExportRequest("txt") })
                             }
                         }
                     }
                 )
 
+                // View mode switcher: Original (Chromium layout) vs Editor (Structured blocks)
+                if (!isLoading) {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = viewMode == WordViewMode.ORIGINAL,
+                                onClick = { switchWordMode(WordViewMode.ORIGINAL) },
+                                label = { Text(if (isUk) "Оригінал" else "Original", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) },
+                                leadingIcon = { Icon(Icons.Filled.Visibility, null, Modifier.size(15.dp)) },
+                                modifier = Modifier.testTag("word_mode_original")
+                            )
+                            FilterChip(
+                                selected = viewMode == WordViewMode.EDITOR,
+                                onClick = { switchWordMode(WordViewMode.EDITOR) },
+                                label = { Text(if (isUk) "Редактор" else "Editor", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false) },
+                                leadingIcon = { Icon(Icons.Filled.Edit, null, Modifier.size(15.dp)) },
+                                modifier = Modifier.testTag("word_mode_editor")
+                            )
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                text = "$wordCount ${if (isUk) "слів" else "words"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
                 // ===== PRO WORD RIBBON (Tables, Page Break, Outline, Find & Replace, Templates, Undo/Redo) =====
-                if (isPro) {
+                if (isPro && viewMode == WordViewMode.EDITOR) {
                     Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 1.dp) {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
@@ -367,6 +453,7 @@ fun WordRichEditorScreen(
                                             redoStack.add(blocks.toList())
                                             val prev = undoStack.removeAt(undoStack.lastIndex)
                                             blocks.clear(); blocks.addAll(prev)
+                                            hasUnsavedEdits = true
                                         }
                                     },
                                     modifier = Modifier.size(34.dp)
@@ -380,6 +467,7 @@ fun WordRichEditorScreen(
                                             undoStack.add(blocks.toList())
                                             val next = redoStack.removeAt(redoStack.lastIndex)
                                             blocks.clear(); blocks.addAll(next)
+                                            hasUnsavedEdits = true
                                         }
                                     },
                                     modifier = Modifier.size(34.dp)
@@ -462,7 +550,7 @@ fun WordRichEditorScreen(
             }
         },
         bottomBar = {
-            Column(modifier = Modifier.fillMaxWidth().imePadding()) {
+            if (viewMode == WordViewMode.EDITOR) Column(modifier = Modifier.fillMaxWidth().imePadding()) {
                 if (selectedBlock != null) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -661,6 +749,25 @@ fun WordRichEditorScreen(
                     )
                 }
             }
+        } else if (viewMode == WordViewMode.ORIGINAL) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (isLoadingHtml && originalHtml.isEmpty()) {
+                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                } else {
+                    OfficeHtmlWebView(
+                        html = originalHtml,
+                        mediaBaseDir = viewModel.repository.officeMediaDir(doc.id),
+                        isDarkBackground = isDarkUi,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("word_original_webview")
+                    )
+                }
+            }
         } else LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize().padding(innerPadding).background(MaterialTheme.colorScheme.background),
@@ -706,6 +813,7 @@ fun WordRichEditorScreen(
                                     value = block.imageCaption,
                                     onValueChange = { cap ->
                                         selectedIdx = idx
+                                        hasUnsavedEdits = true
                                         blocks[idx] = block.copy(imageCaption = cap)
                                     },
                                     textStyle = MaterialTheme.typography.bodySmall.copy(
@@ -795,6 +903,7 @@ fun WordRichEditorScreen(
                                         FilterChip(
                                             selected = false,
                                             onClick = {
+                                                hasUnsavedEdits = true
                                                 val cols = rows.firstOrNull()?.size ?: 2
                                                 blocks[idx] = block.copy(tableRows = rows + listOf(List(cols) { "" }))
                                             },
@@ -803,6 +912,7 @@ fun WordRichEditorScreen(
                                         FilterChip(
                                             selected = false,
                                             onClick = {
+                                                hasUnsavedEdits = true
                                                 blocks[idx] = block.copy(tableRows = rows.map { it + "" })
                                             },
                                             label = { Text(if (isUk) "+ Ст." else "+ Col", style = MaterialTheme.typography.labelSmall) }
@@ -810,14 +920,20 @@ fun WordRichEditorScreen(
                                         if (rows.size > 1) {
                                             FilterChip(
                                                 selected = false,
-                                                onClick = { blocks[idx] = block.copy(tableRows = rows.dropLast(1)) },
+                                                onClick = {
+                                                    hasUnsavedEdits = true
+                                                    blocks[idx] = block.copy(tableRows = rows.dropLast(1))
+                                                },
                                                 label = { Text(if (isUk) "− Ряд" else "− Row", style = MaterialTheme.typography.labelSmall) }
                                             )
                                         }
                                         if ((rows.firstOrNull()?.size ?: 0) > 1) {
                                             FilterChip(
                                                 selected = false,
-                                                onClick = { blocks[idx] = block.copy(tableRows = rows.map { it.dropLast(1) }) },
+                                                onClick = {
+                                                    hasUnsavedEdits = true
+                                                    blocks[idx] = block.copy(tableRows = rows.map { it.dropLast(1) })
+                                                },
                                                 label = { Text(if (isUk) "− Ст." else "− Col", style = MaterialTheme.typography.labelSmall) }
                                             )
                                         }
@@ -838,6 +954,7 @@ fun WordRichEditorScreen(
                                                                 value = cellVal,
                                                                 onValueChange = { nextCell ->
                                                                     selectedIdx = idx
+                                                                    hasUnsavedEdits = true
                                                                     val updated = rows.mapIndexed { ri, rowItem ->
                                                                         if (ri == rIdx) rowItem.mapIndexed { ci, cv -> if (ci == cIdx) nextCell else cv }
                                                                         else rowItem
@@ -916,6 +1033,7 @@ fun WordRichEditorScreen(
                                         checked = block.checked,
                                         onCheckedChange = { checked ->
                                             selectedIdx = idx
+                                            hasUnsavedEdits = true
                                             blocks[idx] = block.copy(checked = checked)
                                         }
                                     )
@@ -929,6 +1047,7 @@ fun WordRichEditorScreen(
                                     value = block.text,
                                     onValueChange = { txt ->
                                         selectedIdx = idx
+                                        hasUnsavedEdits = true
                                         blocks[idx] = block.copy(text = txt)
                                     },
                                     textStyle = TextStyle(
@@ -1194,17 +1313,23 @@ fun SlideDeckEditorScreen(
     val scope = rememberCoroutineScope()
     val isUk = prefs.language == AppLanguage.UK
     val isPro = prefs.officeProMode
+    val isDarkUi = MaterialTheme.colorScheme.background.luminance() < 0.45f
 
     val slides = remember(doc.id) { mutableStateListOf<SlideItem>() }
     var isLoading by remember(doc.id) { mutableStateOf(true) }
     var activeIdx by remember(doc.id) { mutableIntStateOf(0) }
     var viewMode by remember(doc.id) { mutableStateOf(SlideDeckViewMode.SCROLL_FEED) }
+    var hasUnsavedEdits by remember(doc.id) { mutableStateOf(false) }
+    var htmlVersion by remember(doc.id) { mutableIntStateOf(0) }
+    var feedHtml by remember(doc.id) { mutableStateOf("") }
+    var isLoadingFeedHtml by remember(doc.id) { mutableStateOf(true) }
+    var singleSlideHtml by remember(doc.id) { mutableStateOf("") }
+    var isLoadingSlideHtml by remember(doc.id) { mutableStateOf(false) }
     var showAiSheet by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
     var presentationMode by remember { mutableStateOf(false) }
     var showPresenterNotes by remember { mutableStateOf(false) }
     var elapsedSec by remember { mutableIntStateOf(0) }
-    val feedListState = rememberLazyListState()
 
     val slidePhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -1214,14 +1339,42 @@ fun SlideDeckEditorScreen(
                 val res = viewModel.repository.copyPickedImageToMedia(doc.id, uri)
                 res.onSuccess { localPath ->
                     slides[activeIdx] = slides[activeIdx].copy(imagePath = localPath)
+                    hasUnsavedEdits = true
                     viewModel.postMessage(if (isUk) "Фото додано на слайд" else "Image added to slide")
                 }
             }
         }
     }
 
+    fun saveNow(showToast: Boolean = true) {
+        scope.launch {
+            viewModel.repository.saveSlideDeck(doc, SlideDeckData(slides.toList()))
+            hasUnsavedEdits = false
+            htmlVersion++
+            if (showToast) viewModel.postMessage(strings.saved)
+        }
+    }
+
+    fun switchSlideViewMode(target: SlideDeckViewMode) {
+        if ((target == SlideDeckViewMode.SCROLL_FEED || target == SlideDeckViewMode.SLIDE) && hasUnsavedEdits) {
+            scope.launch {
+                viewModel.repository.saveSlideDeck(doc, SlideDeckData(slides.toList()))
+                hasUnsavedEdits = false
+                htmlVersion++
+                viewMode = target
+            }
+        } else {
+            viewMode = target
+        }
+    }
+
     BackHandler {
-        if (presentationMode) presentationMode = false else onBack()
+        if (presentationMode) {
+            presentationMode = false
+        } else {
+            if (hasUnsavedEdits) saveNow(showToast = false)
+            onBack()
+        }
     }
 
     LaunchedEffect(doc.id) {
@@ -1230,18 +1383,40 @@ fun SlideDeckEditorScreen(
         val loaded = viewModel.repository.loadSlideDeck(doc).slides
         slides.addAll(loaded)
         activeIdx = 0
+        hasUnsavedEdits = false
         val hasVisualContent = loaded.any {
             it.elements.isNotEmpty() || it.backgroundImagePath.isNotBlank() ||
                 it.extraImagePaths.isNotEmpty() || it.tables.isNotEmpty() ||
                 it.backgroundColorHex.isNotBlank() || it.imagePath.isNotBlank()
         }
         viewMode = when {
-            hasVisualContent && loaded.size > 1 -> SlideDeckViewMode.SCROLL_FEED
-            hasVisualContent -> SlideDeckViewMode.SLIDE
             loaded.size > 1 -> SlideDeckViewMode.SCROLL_FEED
-            else -> SlideDeckViewMode.EDIT
+            hasVisualContent -> SlideDeckViewMode.SLIDE
+            else -> SlideDeckViewMode.SCROLL_FEED
         }
         isLoading = false
+    }
+
+    LaunchedEffect(doc.id, htmlVersion, isDarkUi) {
+        isLoadingFeedHtml = true
+        feedHtml = viewModel.repository.loadPresentationOriginalHtml(
+            doc = doc,
+            singleSlideIndex = null,
+            isDarkUi = isDarkUi
+        )
+        isLoadingFeedHtml = false
+    }
+
+    LaunchedEffect(doc.id, activeIdx, htmlVersion, isDarkUi, viewMode, presentationMode) {
+        if (viewMode == SlideDeckViewMode.SLIDE || presentationMode) {
+            isLoadingSlideHtml = true
+            singleSlideHtml = viewModel.repository.loadPresentationOriginalHtml(
+                doc = doc,
+                singleSlideIndex = activeIdx,
+                isDarkUi = if (presentationMode) true else isDarkUi
+            )
+            isLoadingSlideHtml = false
+        }
     }
 
     LaunchedEffect(presentationMode) {
@@ -1260,24 +1435,11 @@ fun SlideDeckEditorScreen(
             .joinToString("\n\n")
     }
 
-    fun saveNow() {
-        scope.launch {
-            viewModel.repository.saveSlideDeck(doc, SlideDeckData(slides.toList()))
-            viewModel.postMessage(strings.saved)
-        }
-    }
-
     // ===== FULL-SCREEN SLIDESHOW PRESENTATION MODE =====
     if (presentationMode && current != null) {
-        val hasRichCanvas = current.elements.isNotEmpty() ||
-            current.backgroundImagePath.isNotBlank() ||
-            current.backgroundColorHex.isNotBlank() ||
-            current.tables.isNotEmpty() ||
-            current.extraImagePaths.isNotEmpty()
-        val pal = slidePaletteFor(current.themePreset)
-        val stageBg = if (hasRichCanvas) Color(0xFF111316) else pal.bg
-        val stageText = if (hasRichCanvas) Color(0xFFF3F5F7) else pal.text
-        val stageMuted = if (hasRichCanvas) Color(0xFFB5BCC4) else pal.muted
+        val stageBg = Color(0xFF111316)
+        val stageText = Color(0xFFF3F5F7)
+        val stageMuted = Color(0xFFB5BCC4)
         val mins = elapsedSec / 60
         val secs = elapsedSec % 60
         Box(
@@ -1286,24 +1448,24 @@ fun SlideDeckEditorScreen(
                 .background(stageBg)
                 .padding(16.dp)
         ) {
-            if (hasRichCanvas) {
+            if (singleSlideHtml.isNotEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(top = 56.dp, bottom = 72.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    VisualSlideCanvas(
-                        slide = current,
-                        slideIndex = activeIdx,
-                        totalSlides = slides.size,
-                        prefs = prefs,
+                    OfficeHtmlWebView(
+                        html = singleSlideHtml,
+                        mediaBaseDir = viewModel.repository.officeMediaDir(doc.id),
+                        isDarkBackground = true,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 960.dp)
+                            .fillMaxSize()
+                            .testTag("presentation_webview")
                     )
                 }
             } else {
+                val pal = slidePaletteFor(current.themePreset)
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1443,7 +1605,10 @@ fun SlideDeckEditorScreen(
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     navigationIcon = {
-                        IconButton(onClick = { saveNow(); onBack() }) {
+                        IconButton(onClick = {
+                            if (hasUnsavedEdits) saveNow(showToast = false)
+                            onBack()
+                        }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, strings.cancel)
                         }
                     },
@@ -1455,7 +1620,13 @@ fun SlideDeckEditorScreen(
                             onToggle = { viewModel.setOfficeProMode(!isPro) }
                         )
                         if (slides.isNotEmpty()) {
-                            IconButton(onClick = { presentationMode = true }, modifier = Modifier.testTag("slides_present_btn")) {
+                            IconButton(
+                                onClick = {
+                                    if (hasUnsavedEdits) saveNow(showToast = false)
+                                    presentationMode = true
+                                },
+                                modifier = Modifier.testTag("slides_present_btn")
+                            ) {
                                 Icon(Icons.Filled.PlayArrow, if (isUk) "Показ слайдів" else "Present", tint = MaterialTheme.colorScheme.primary)
                             }
                         }
@@ -1466,8 +1637,8 @@ fun SlideDeckEditorScreen(
                         Box {
                             IconButton(onClick = { showExportMenu = true }) { Icon(Icons.Filled.Share, strings.export) }
                             DropdownMenu(expanded = showExportMenu, onDismissRequest = { showExportMenu = false }) {
-                                DropdownMenuItem(text = { Text("PowerPoint (.pptx)") }, onClick = { showExportMenu = false; saveNow(); onExportRequest("pptx") })
-                                DropdownMenuItem(text = { Text(strings.exportPdf) }, onClick = { showExportMenu = false; saveNow(); onExportRequest("pdf") })
+                                DropdownMenuItem(text = { Text("PowerPoint (.pptx)") }, onClick = { showExportMenu = false; if (hasUnsavedEdits) saveNow(false); onExportRequest("pptx") })
+                                DropdownMenuItem(text = { Text(strings.exportPdf) }, onClick = { showExportMenu = false; if (hasUnsavedEdits) saveNow(false); onExportRequest("pdf") })
                             }
                         }
                     }
@@ -1488,7 +1659,7 @@ fun SlideDeckEditorScreen(
                             item {
                                 FilterChip(
                                     selected = viewMode == SlideDeckViewMode.SCROLL_FEED,
-                                    onClick = { viewMode = SlideDeckViewMode.SCROLL_FEED },
+                                    onClick = { switchSlideViewMode(SlideDeckViewMode.SCROLL_FEED) },
                                     label = {
                                         Text(
                                             if (isUk) "Стрічка (${slides.size})" else "Scroll (${slides.size})",
@@ -1504,7 +1675,7 @@ fun SlideDeckEditorScreen(
                             item {
                                 FilterChip(
                                     selected = viewMode == SlideDeckViewMode.SLIDE,
-                                    onClick = { viewMode = SlideDeckViewMode.SLIDE },
+                                    onClick = { switchSlideViewMode(SlideDeckViewMode.SLIDE) },
                                     label = {
                                         Text(
                                             if (isUk) "Слайд" else "Slide",
@@ -1513,14 +1684,14 @@ fun SlideDeckEditorScreen(
                                             softWrap = false
                                         )
                                     },
-                                    leadingIcon = { Icon(Icons.Filled.PlayArrow, null, Modifier.size(15.dp)) },
+                                    leadingIcon = { Icon(Icons.Filled.Visibility, null, Modifier.size(15.dp)) },
                                     modifier = Modifier.testTag("slides_mode_slide")
                                 )
                             }
                             item {
                                 FilterChip(
                                     selected = viewMode == SlideDeckViewMode.EDIT,
-                                    onClick = { viewMode = SlideDeckViewMode.EDIT },
+                                    onClick = { switchSlideViewMode(SlideDeckViewMode.EDIT) },
                                     label = {
                                         Text(
                                             if (isUk) "Редактор" else "Edit",
@@ -1559,93 +1730,38 @@ fun SlideDeckEditorScreen(
                 }
             }
         } else if (viewMode == SlideDeckViewMode.SCROLL_FEED) {
-            // ===== CONTINUOUS VERTICAL SCROLL FEED OF ALL VISUAL SLIDES =====
-            LazyColumn(
-                state = feedListState,
+            // ===== FULL-FIDELITY CHROMIUM PRESENTATION SCROLL FEED (ALL SLIDES, PINCH-ZOOM) =====
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .testTag("slides_feed_list"),
-                contentPadding = PaddingValues(viewport.screenPadding),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                itemsIndexed(slides, key = { i, s -> "${s.id}_$i" }) { idx, slide ->
-                    val isSel = idx == activeIdx
-                    Column(
+                if (isLoadingFeedHtml && feedHtml.isEmpty()) {
+                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                } else {
+                    OfficeHtmlWebView(
+                        html = feedHtml,
+                        mediaBaseDir = viewModel.repository.officeMediaDir(doc.id),
+                        isDarkBackground = isDarkUi,
+                        onSlideClick = { idx ->
+                            if (idx in slides.indices) {
+                                activeIdx = idx
+                                switchSlideViewMode(SlideDeckViewMode.SLIDE)
+                            }
+                        },
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 820.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = (if (isUk) "Слайд ${idx + 1} / ${slides.size}" else "Slide ${idx + 1} / ${slides.size}") +
-                                    if (slide.title.isNotBlank()) " • ${slide.title}" else "",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(
-                                    onClick = {
-                                        activeIdx = idx
-                                        presentationMode = true
-                                    }
-                                ) {
-                                    Text(if (isUk) "Показ" else "Present", style = MaterialTheme.typography.labelSmall)
-                                }
-                                TextButton(
-                                    onClick = {
-                                        activeIdx = idx
-                                        viewMode = SlideDeckViewMode.EDIT
-                                    }
-                                ) {
-                                    Text(if (isUk) "Редаг." else "Edit", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-
-                        VisualSlideCanvas(
-                            slide = slide,
-                            slideIndex = idx,
-                            totalSlides = slides.size,
-                            prefs = prefs,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    activeIdx = idx
-                                    viewMode = SlideDeckViewMode.SLIDE
-                                }
-                                .testTag("visual_slide_card_$idx")
-                        )
-
-                        if (slide.notes.isNotBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "${if (isUk) "Нотатки:" else "Notes:"} ${slide.notes}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(10.dp)
-                                )
-                            }
-                        }
-                    }
+                            .fillMaxSize()
+                            .testTag("slides_original_webview")
+                    )
                 }
-
-                item {
-                    OutlinedButton(
-                        onClick = {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(14.dp)
+                        .clickable {
                             slides.add(
                                 SlideItem(
                                     title = if (isUk) "Слайд ${slides.size + 1}" else "Slide ${slides.size + 1}",
@@ -1653,14 +1769,23 @@ fun SlideDeckEditorScreen(
                                     themePreset = current?.themePreset ?: SlideThemePreset.WARM_PAPER
                                 )
                             )
+                            hasUnsavedEdits = true
                             activeIdx = slides.lastIndex
                             viewMode = SlideDeckViewMode.EDIT
-                        },
-                        modifier = Modifier.fillMaxWidth().testTag("slide_add_btn_feed")
+                        }
+                        .testTag("slide_add_btn_feed")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(strings.addSlide)
+                        Icon(Icons.Filled.Add, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Text(
+                            text = strings.addSlide,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
                     }
                 }
             }
@@ -1668,7 +1793,7 @@ fun SlideDeckEditorScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
+                .then(if (viewMode == SlideDeckViewMode.EDIT) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(viewport.screenPadding)
                 .imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1761,6 +1886,7 @@ fun SlideDeckEditorScreen(
                                         themePreset = current?.themePreset ?: SlideThemePreset.WARM_PAPER
                                     )
                                 )
+                                hasUnsavedEdits = true
                                 activeIdx = slides.lastIndex
                             }
                             .testTag("slide_add_btn")
@@ -1788,17 +1914,38 @@ fun SlideDeckEditorScreen(
                 val pal = slidePaletteFor(current.themePreset)
 
                 if (viewMode == SlideDeckViewMode.SLIDE) {
-                    // ===== SINGLE VISUAL SLIDE VIEW =====
-                    VisualSlideCanvas(
-                        slide = current,
-                        slideIndex = activeIdx,
-                        totalSlides = slides.size,
-                        prefs = prefs,
+                    // ===== SINGLE CHROMIUM FIDELITY SLIDE VIEW =====
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .widthIn(max = 820.dp)
-                            .testTag("visual_slide_active")
-                    )
+                            .weight(1f)
+                    ) {
+                        if (isLoadingSlideHtml && singleSlideHtml.isEmpty()) {
+                            CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                        } else if (singleSlideHtml.isNotEmpty()) {
+                            OfficeHtmlWebView(
+                                html = singleSlideHtml,
+                                mediaBaseDir = viewModel.repository.officeMediaDir(doc.id),
+                                isDarkBackground = isDarkUi,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .testTag("visual_slide_active")
+                            )
+                        } else {
+                            VisualSlideCanvas(
+                                slide = current,
+                                slideIndex = activeIdx,
+                                totalSlides = slides.size,
+                                prefs = prefs,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .widthIn(max = 820.dp)
+                                    .align(Alignment.Center)
+                                    .testTag("visual_slide_active")
+                            )
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1832,7 +1979,13 @@ fun SlideDeckEditorScreen(
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(
+                                Modifier
+                                    .padding(10.dp)
+                                    .heightIn(max = 88.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 Text(
                                     text = strings.pdfTextNote,
                                     style = MaterialTheme.typography.labelMedium,
@@ -1840,7 +1993,7 @@ fun SlideDeckEditorScreen(
                                 )
                                 Text(
                                     text = current.notes,
-                                    style = MaterialTheme.typography.bodyMedium
+                                    style = MaterialTheme.typography.bodySmall
                                 )
                             }
                         }
@@ -1853,7 +2006,10 @@ fun SlideDeckEditorScreen(
                             items(SlideLayout.entries) { lay ->
                                 FilterChip(
                                     selected = current.layout == lay,
-                                    onClick = { slides[activeIdx] = current.copy(layout = lay) },
+                                    onClick = {
+                                        hasUnsavedEdits = true
+                                        slides[activeIdx] = current.copy(layout = lay)
+                                    },
                                     label = { Text(if (isUk) lay.labelUk else lay.labelEn, style = MaterialTheme.typography.labelSmall) }
                                 )
                             }
@@ -1862,7 +2018,10 @@ fun SlideDeckEditorScreen(
                             items(SlideThemePreset.entries) { th ->
                                 FilterChip(
                                     selected = current.themePreset == th,
-                                    onClick = { slides[activeIdx] = current.copy(themePreset = th, backgroundColorHex = "") },
+                                    onClick = {
+                                        hasUnsavedEdits = true
+                                        slides[activeIdx] = current.copy(themePreset = th, backgroundColorHex = "")
+                                    },
                                     label = { Text(if (isUk) th.labelUk else th.labelEn, style = MaterialTheme.typography.labelSmall) }
                                 )
                             }
@@ -1902,7 +2061,10 @@ fun SlideDeckEditorScreen(
 
                             BasicTextField(
                                 value = current.title,
-                                onValueChange = { slides[activeIdx] = current.copy(title = it) },
+                                onValueChange = {
+                                    hasUnsavedEdits = true
+                                    slides[activeIdx] = current.copy(title = it)
+                                },
                                 textStyle = MaterialTheme.typography.headlineSmall.copy(
                                     fontFamily = prefs.readerFont.fontFamily,
                                     color = pal.accent,
@@ -1931,7 +2093,10 @@ fun SlideDeckEditorScreen(
                                 ) {
                                     BasicTextField(
                                         value = current.statValue.ifEmpty { "94%" },
-                                        onValueChange = { slides[activeIdx] = current.copy(statValue = it) },
+                                        onValueChange = {
+                                            hasUnsavedEdits = true
+                                            slides[activeIdx] = current.copy(statValue = it)
+                                        },
                                         textStyle = TextStyle(
                                             fontFamily = prefs.codeFont.fontFamily,
                                             fontSize = 34.sp,
@@ -1943,7 +2108,10 @@ fun SlideDeckEditorScreen(
                                     )
                                     BasicTextField(
                                         value = current.statLabel.ifEmpty { if (isUk) "Ключовий показник" else "Key Metric" },
-                                        onValueChange = { slides[activeIdx] = current.copy(statLabel = it) },
+                                        onValueChange = {
+                                            hasUnsavedEdits = true
+                                            slides[activeIdx] = current.copy(statLabel = it)
+                                        },
                                         textStyle = MaterialTheme.typography.titleMedium.copy(color = pal.muted),
                                         cursorBrush = SolidColor(pal.accent),
                                         modifier = Modifier.weight(1f)
@@ -1958,7 +2126,10 @@ fun SlideDeckEditorScreen(
                                 ) {
                                     BasicTextField(
                                         value = current.body,
-                                        onValueChange = { slides[activeIdx] = current.copy(body = it) },
+                                        onValueChange = {
+                                            hasUnsavedEdits = true
+                                            slides[activeIdx] = current.copy(body = it)
+                                        },
                                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = prefs.readerFont.fontFamily, color = pal.text),
                                         cursorBrush = SolidColor(pal.accent),
                                         modifier = Modifier.weight(1f).heightIn(min = 120.dp)
@@ -1966,7 +2137,10 @@ fun SlideDeckEditorScreen(
                                     Box(Modifier.width(1.dp).heightIn(min = 120.dp).background(pal.accent.copy(alpha = 0.25f)))
                                     BasicTextField(
                                         value = current.rightColumnBody,
-                                        onValueChange = { slides[activeIdx] = current.copy(rightColumnBody = it) },
+                                        onValueChange = {
+                                            hasUnsavedEdits = true
+                                            slides[activeIdx] = current.copy(rightColumnBody = it)
+                                        },
                                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = prefs.readerFont.fontFamily, color = pal.text),
                                         cursorBrush = SolidColor(pal.accent),
                                         modifier = Modifier.weight(1f).heightIn(min = 120.dp)
@@ -1980,7 +2154,10 @@ fun SlideDeckEditorScreen(
                                 val bodyField: @Composable (Modifier) -> Unit = { mod ->
                                     BasicTextField(
                                         value = current.body,
-                                        onValueChange = { slides[activeIdx] = current.copy(body = it) },
+                                        onValueChange = {
+                                            hasUnsavedEdits = true
+                                            slides[activeIdx] = current.copy(body = it)
+                                        },
                                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                                             fontFamily = prefs.readerFont.fontFamily,
                                             lineHeight = 24.sp,
@@ -2040,7 +2217,10 @@ fun SlideDeckEditorScreen(
 
                     OutlinedTextField(
                         value = current.notes,
-                        onValueChange = { slides[activeIdx] = current.copy(notes = it) },
+                        onValueChange = {
+                            hasUnsavedEdits = true
+                            slides[activeIdx] = current.copy(notes = it)
+                        },
                         label = { Text(strings.pdfTextNote) },
                         minLines = 3,
                         modifier = Modifier.fillMaxWidth()
@@ -2052,7 +2232,10 @@ fun SlideDeckEditorScreen(
                     item {
                         FilterChip(
                             selected = true,
-                            onClick = { presentationMode = true },
+                            onClick = {
+                                if (hasUnsavedEdits) saveNow(showToast = false)
+                                presentationMode = true
+                            },
                             label = { Text(if (isUk) "Показ слайдів" else "Present") },
                             leadingIcon = { Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp)) },
                             modifier = Modifier.testTag("slide_present_chip")
@@ -2078,7 +2261,10 @@ fun SlideDeckEditorScreen(
                         item {
                             FilterChip(
                                 selected = false,
-                                onClick = { slides[activeIdx] = current.copy(imagePath = "") },
+                                onClick = {
+                                    hasUnsavedEdits = true
+                                    slides[activeIdx] = current.copy(imagePath = "")
+                                },
                                 label = { Text(if (isUk) "Прибрати фото" else "Remove Photo") }
                             )
                         }
@@ -2092,6 +2278,7 @@ fun SlideDeckEditorScreen(
                                         val item = slides.removeAt(activeIdx)
                                         slides.add(activeIdx - 1, item)
                                         activeIdx--
+                                        hasUnsavedEdits = true
                                     },
                                     label = { Text("←") }
                                 )
@@ -2105,6 +2292,7 @@ fun SlideDeckEditorScreen(
                                         val item = slides.removeAt(activeIdx)
                                         slides.add(activeIdx + 1, item)
                                         activeIdx++
+                                        hasUnsavedEdits = true
                                     },
                                     label = { Text("→") }
                                 )
@@ -2117,6 +2305,7 @@ fun SlideDeckEditorScreen(
                             onClick = {
                                 slides.add(activeIdx + 1, current.copy(id = UUID.randomUUID().toString()))
                                 activeIdx++
+                                hasUnsavedEdits = true
                             },
                             label = { Text(strings.copy) },
                             leadingIcon = { Icon(Icons.Filled.ContentCopy, null, Modifier.size(16.dp)) }
@@ -2129,6 +2318,7 @@ fun SlideDeckEditorScreen(
                                 onClick = {
                                     slides.removeAt(activeIdx)
                                     activeIdx = (activeIdx - 1).coerceAtLeast(0)
+                                    hasUnsavedEdits = true
                                 },
                                 label = { Text(strings.delete) },
                                 leadingIcon = { Icon(Icons.Filled.Delete, null, Modifier.size(16.dp)) }

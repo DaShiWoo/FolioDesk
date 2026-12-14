@@ -1,15 +1,19 @@
 package com.example
 
 import com.example.domain.DocumentFormat
+import com.example.engine.ApachePoiLegacyEngine
 import com.example.engine.BlockAlign
 import com.example.engine.BlockKind
 import com.example.engine.ExcelProEngine
 import com.example.engine.LegacyAndArchiveFormatEngine
 import com.example.engine.OfficeDocumentEngine
+import com.example.engine.PptxHeavyHtmlEngine
 import com.example.engine.SheetData
 import com.example.engine.SlideThemePreset
 import com.example.engine.SlideVisualKind
+import com.example.engine.WordHeavyHtmlEngine
 import com.example.engine.WorkbookData
+import org.apache.poi.poifs.filesystem.POIFSFileSystem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -538,5 +542,225 @@ class OfficeDocumentEngineTest {
         val tblEl = s.elements.firstOrNull { it.kind == SlideVisualKind.TABLE }
         assertNotNull(tblEl)
         assertEquals(listOf(listOf("Місяць", "Продажі")), tblEl!!.tableRows)
+    }
+
+    @Test
+    fun `legacy doc formats RTF MHTML and OLE2 streams detect and parse reliably`() {
+        val dir = tempFolder.newFolder("legacy_doc_dir")
+
+        // 1. OLE2 container stream detection via POIFSFileSystem
+        val oleDoc = File(dir, "container.doc")
+        POIFSFileSystem().use { fs ->
+            fs.createDocument(ByteArrayInputStream(ByteArray(512)), "WordDocument")
+            oleDoc.outputStream().use { out -> fs.writeFilesystem(out) }
+        }
+        assertEquals(DocumentFormat.DOC, ApachePoiLegacyEngine.detectOle2StreamFormat(oleDoc))
+        assertEquals(DocumentFormat.DOC, LegacyAndArchiveFormatEngine.detectOle2Format(oleDoc))
+
+        val oleXls = File(dir, "sheet_no_ext")
+        POIFSFileSystem().use { fs ->
+            fs.createDocument(ByteArrayInputStream(ByteArray(512)), "Workbook")
+            oleXls.outputStream().use { out -> fs.writeFilesystem(out) }
+        }
+        assertEquals(DocumentFormat.XLS, OfficeDocumentEngine.detectFormatFromFileContent(oleXls))
+
+        // 2. Quoted-printable MHTML masquerading as .doc
+        val mhtmlDoc = File(dir, "report.doc")
+        mhtmlDoc.writeText(
+            """MIME-Version: 1.0
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><h1>=D0=97=D0=B2=D1=96=D1=82</h1><p>Financial summary</p></body></html>"""
+        )
+        val blocks = LegacyAndArchiveFormatEngine.readLegacyDoc(mhtmlDoc)
+        assertTrue(blocks.any { it.text.contains("Звіт") })
+        assertTrue(blocks.any { it.text.contains("Financial summary") })
+
+        val mhtmlHtml = WordHeavyHtmlEngine.buildWordDocumentHtml(mhtmlDoc, File(dir, "media_mhtml"))
+        assertTrue(mhtmlHtml.contains("Financial summary"))
+
+        // 3. RTF saved as .doc
+        val rtfDoc = File(dir, "legacy_rtf.doc")
+        rtfDoc.writeText("""{\rtf1\ansi {\b Header Line}\par Second paragraph text}""")
+        val rtfHtml = WordHeavyHtmlEngine.buildWordDocumentHtml(rtfDoc, File(dir, "media_rtf"))
+        assertTrue(rtfHtml.contains("Header Line"))
+        assertTrue(rtfHtml.contains("Second paragraph text"))
+    }
+
+    @Test
+    fun `pptx heavy html engine inherits layout coordinates clrMap and renders tables`() {
+        val dir = tempFolder.newFolder("pptx_heavy_dir")
+        val pptxFile = File(dir, "inherited.pptx")
+        pptxFile.writeBytes(
+            buildZipBytes(
+                mapOf(
+                    "ppt/presentation.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                          <p:sldIdLst><p:sldId id="256" r:id="rIdS1"/></p:sldIdLst>
+                          <p:sldSz cx="12192000" cy="6858000"/>
+                        </p:presentation>""".toByteArray(),
+                    "ppt/_rels/presentation.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                          <Relationship Id="rIdS1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+                          <Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+                        </Relationships>""".toByteArray(),
+                    "ppt/theme/theme1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                          <a:themeElements>
+                            <a:clrScheme name="Corp">
+                              <a:dk1><a:srgbClr val="112233"/></a:dk1>
+                              <a:lt1><a:srgbClr val="FBF9F5"/></a:lt1>
+                              <a:accent1><a:srgbClr val="C62828"/></a:accent1>
+                            </a:clrScheme>
+                          </a:themeElements>
+                        </a:theme>""".toByteArray(),
+                    "ppt/slideMasters/slideMaster1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                          <p:cSld>
+                            <p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr></p:bg>
+                            <p:spTree>
+                              <p:sp>
+                                <p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                                <p:spPr><a:xfrm><a:off x="635000" y="635000"/><a:ext cx="10160000" cy="1270000"/></a:xfrm></p:spPr>
+                              </p:sp>
+                            </p:spTree>
+                          </p:cSld>
+                          <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1"/>
+                          <p:txStyles>
+                            <p:titleStyle>
+                              <a:lvl1pPr algn="ctr"><a:defRPr sz="3200"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:defRPr></a:lvl1pPr>
+                            </p:titleStyle>
+                          </p:txStyles>
+                        </p:sldMaster>""".toByteArray(),
+                    "ppt/slideLayouts/_rels/slideLayout1.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                          <Relationship Id="rIdM1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+                        </Relationships>""".toByteArray(),
+                    "ppt/slideLayouts/slideLayout1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                          <p:cSld>
+                            <p:spTree>
+                              <p:sp>
+                                <p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                                <p:spPr><a:xfrm><a:off x="1270000" y="1905000"/><a:ext cx="8890000" cy="1143000"/></a:xfrm></p:spPr>
+                              </p:sp>
+                            </p:spTree>
+                          </p:cSld>
+                        </p:sldLayout>""".toByteArray(),
+                    "ppt/slides/_rels/slide1.xml.rels" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                          <Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+                        </Relationships>""".toByteArray(),
+                    "ppt/slides/slide1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                          <p:cSld>
+                            <p:spTree>
+                              <p:sp>
+                                <p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                                <p:spPr/>
+                                <p:txBody>
+                                  <a:p><a:r><a:rPr b="1"/><a:t>Успадкований Заголовок</a:t></a:r></a:p>
+                                </p:txBody>
+                              </p:sp>
+                              <p:graphicFrame>
+                                <p:xfrm><a:off x="1270000" y="3429000"/><a:ext cx="8890000" cy="1905000"/></p:xfrm>
+                                <a:graphic><a:graphicData>
+                                  <a:tbl>
+                                    <a:tblGrid><a:gridCol w="4445000"/><a:gridCol w="4445000"/></a:tblGrid>
+                                    <a:tr h="635000">
+                                      <a:tc><a:txBody><a:p><a:r><a:t>Клітинка А</a:t></a:r></a:p></a:txBody></a:tc>
+                                      <a:tc><a:txBody><a:p><a:r><a:t>Клітинка Б</a:t></a:r></a:p></a:txBody></a:tc>
+                                    </a:tr>
+                                  </a:tbl>
+                                </a:graphicData></a:graphic>
+                              </p:graphicFrame>
+                            </p:spTree>
+                          </p:cSld>
+                        </p:sld>""".toByteArray()
+                )
+            )
+        )
+
+        val html = PptxHeavyHtmlEngine.buildPresentationHtml(
+            file = pptxFile,
+            mediaOutputDir = File(dir, "media_out")
+        )
+        // SlideLayout coordinate 1270000 EMU = 100pt, 1905000 EMU = 150pt
+        assertTrue(html.contains("left:100.00px;top:150.00px;"))
+        // Inherited bg1 -> lt1 (#FBF9F5) and accent1 (#C62828)
+        assertTrue(html.contains("#FBF9F5"))
+        assertTrue(html.contains("#C62828"))
+        assertTrue(html.contains("Успадкований Заголовок"))
+        assertTrue(html.contains("<table class=\"ppt-tbl\""))
+        assertTrue(html.contains("<colgroup>"))
+        assertTrue(html.contains("Клітинка А"))
+    }
+
+    @Test
+    fun `word heavy html engine renders multi-run docx formatting lists and tables`() {
+        val dir = tempFolder.newFolder("word_heavy_dir")
+        val docxFile = File(dir, "styled.docx")
+        docxFile.writeBytes(
+            buildZipBytes(
+                mapOf(
+                    "word/styles.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                          <w:style w:type="paragraph" w:styleId="Heading1">
+                            <w:name w:val="Heading 1"/>
+                            <w:rPr><w:b/><w:sz w:val="36"/></w:rPr>
+                          </w:style>
+                        </w:styles>""".toByteArray(),
+                    "word/numbering.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                          <w:abstractNum w:abstractNumId="1">
+                            <w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl>
+                          </w:abstractNum>
+                          <w:num w:numId="5"><w:abstractNumId w:val="1"/></w:num>
+                        </w:numbering>""".toByteArray(),
+                    "word/document.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                          <w:body>
+                            <w:p>
+                              <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+                              <w:r><w:t>Головний Заголовок</w:t></w:r>
+                            </w:p>
+                            <w:p>
+                              <w:r><w:rPr><w:b/><w:color w:val="2E6B4F"/></w:rPr><w:t>Жирний зелений</w:t></w:r>
+                              <w:r><w:rPr><w:i/></w:rPr><w:t> та курсив</w:t></w:r>
+                            </w:p>
+                            <w:p>
+                              <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr>
+                              <w:r><w:t>Пункт списку</w:t></w:r>
+                            </w:p>
+                            <w:tbl>
+                              <w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>
+                              <w:tr>
+                                <w:tc><w:tcPr><w:shd w:fill="EFECE6"/></w:tcPr><w:p><w:r><w:t>Колонка 1</w:t></w:r></w:p></w:tc>
+                                <w:tc><w:p><w:r><w:t>Значення 1</w:t></w:r></w:p></w:tc>
+                              </w:tr>
+                            </w:tbl>
+                          </w:body>
+                        </w:document>""".toByteArray()
+                )
+            )
+        )
+
+        val html = WordHeavyHtmlEngine.buildWordDocumentHtml(docxFile, File(dir, "media_word"))
+        assertTrue(html.contains("<h1"))
+        assertTrue(html.contains("Головний Заголовок</span></h1>"))
+        assertTrue(html.contains("font-size:18.0pt"))
+        assertTrue(html.contains("font-weight:700"))
+        assertTrue(html.contains("#2E6B4F"))
+        assertTrue(html.contains("font-style:italic"))
+        assertTrue(html.contains("1."))
+        assertTrue(html.contains("Пункт списку"))
+        assertTrue(html.contains("<table class=\"doc-table\">"))
+        assertTrue(html.contains("background-color:#EFECE6"))
+        assertTrue(html.contains("Колонка 1"))
     }
 }
