@@ -682,6 +682,7 @@ object LegacyAndArchiveFormatEngine {
         if (OfficeDocumentEngine.isZipArchive(file)) {
             return OfficeDocumentEngine.readPptxFile(file, mediaOutputDir)
         }
+        ApachePoiPptEngine.readPptDeck(file, mediaOutputDir)?.let { return it }
         val bytes = runCatching { file.readBytes() }.getOrElse {
             return SlideDeckData(listOf(SlideItem(title = "Slide 1", body = "")))
         }

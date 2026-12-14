@@ -85,6 +85,22 @@ internal object OoxmlHeavyHelpers {
         return null
     }
 
+    fun findAllDescendants(parent: Node, local: String): List<Element> {
+        val out = ArrayList<Element>()
+        fun walk(n: Node) {
+            val cn = n.childNodes
+            for (i in 0 until cn.length) {
+                val child = cn.item(i)
+                if (child is Element) {
+                    if (localName(child) == local) out.add(child)
+                    walk(child)
+                }
+            }
+        }
+        walk(parent)
+        return out
+    }
+
     fun attr(el: Element?, localName: String): String {
         if (el == null) return ""
         el.getAttribute(localName)?.takeIf { it.isNotEmpty() }?.let { return it }
@@ -334,6 +350,28 @@ internal object OoxmlHeavyHelpers {
     fun normalizeHex6(raw: String): String {
         val hex = raw.trim().removePrefix("#").uppercase()
         return if (hex.length == 6 && hex.all { it in "0123456789ABCDEF" }) "#$hex" else ""
+    }
+
+    fun applyWordTintShade(hex: String, tintHex: String, shadeHex: String): String {
+        if (hex.length != 7 || !hex.startsWith("#")) return hex
+        var r = hex.substring(1, 3).toIntOrNull(16) ?: return hex
+        var g = hex.substring(3, 5).toIntOrNull(16) ?: return hex
+        var b = hex.substring(5, 7).toIntOrNull(16) ?: return hex
+        val tintVal = tintHex.trim().toIntOrNull(16)
+        if (tintVal != null && tintVal in 1..255) {
+            val f = tintVal / 255.0
+            r = (r * f + 255.0 * (1.0 - f)).roundToInt().coerceIn(0, 255)
+            g = (g * f + 255.0 * (1.0 - f)).roundToInt().coerceIn(0, 255)
+            b = (b * f + 255.0 * (1.0 - f)).roundToInt().coerceIn(0, 255)
+        }
+        val shadeVal = shadeHex.trim().toIntOrNull(16)
+        if (shadeVal != null && shadeVal in 1..255) {
+            val f = shadeVal / 255.0
+            r = (r * f).roundToInt().coerceIn(0, 255)
+            g = (g * f).roundToInt().coerceIn(0, 255)
+            b = (b * f).roundToInt().coerceIn(0, 255)
+        }
+        return String.format(Locale.US, "#%02X%02X%02X", r, g, b)
     }
 
     private fun presetColorToHex(name: String): String = when (name.lowercase()) {

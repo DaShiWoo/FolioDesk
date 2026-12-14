@@ -35,6 +35,21 @@ data class RichBlock(
     val imageRelId: String = ""
 )
 
+data class NativePivotTableInfo(
+    val name: String,
+    val ref: String = "",
+    val sourceSheet: String = "",
+    val sourceRef: String = "",
+    val rowFields: List<String> = emptyList(),
+    val columnFields: List<String> = emptyList(),
+    val dataFields: List<String> = emptyList(),
+    val pageFields: List<String> = emptyList(),
+    val rowFieldIndices: List<Int> = emptyList(),
+    val colFieldIndices: List<Int> = emptyList(),
+    val dataFieldIndices: List<Int> = emptyList(),
+    val aggregation: PivotAggregation = PivotAggregation.SUM
+)
+
 data class SheetData(
     val name: String,
     val rows: List<List<String>>,
@@ -43,11 +58,16 @@ data class SheetData(
     val freezeHeaderRow: Boolean = false,
     val freezeFirstCol: Boolean = false,
     val conditionalFormat: ConditionalFormatConfig = ConditionalFormatConfig(),
-    val mergedCells: List<String> = emptyList()
+    val mergedCells: List<String> = emptyList(),
+    val cachedValues: Map<String, String> = emptyMap(), // key = "r:c" -> cached evaluated result
+    val cellFormulas: Map<String, String> = emptyMap(), // key = "r:c" -> raw formula when grid stores cached value
+    val colWidthsPx: Map<Int, Int> = emptyMap(),
+    val pivotTables: List<NativePivotTableInfo> = emptyList()
 )
 
 data class WorkbookData(
-    val sheets: List<SheetData>
+    val sheets: List<SheetData>,
+    val namedRanges: Map<String, String> = emptyMap()
 )
 
 enum class SlideLayout(val labelUk: String, val labelEn: String) {
@@ -212,7 +232,7 @@ object OfficeDocumentEngine {
     fun readDocxFile(file: File, mediaOutputDir: File? = null): List<RichBlock> {
         if (!file.exists() || file.length() == 0L) return listOf(RichBlock(text = ""))
         if (LegacyAndArchiveFormatEngine.isOle2Binary(file)) {
-            return LegacyAndArchiveFormatEngine.readLegacyDoc(file)
+            return LegacyAndArchiveFormatEngine.readLegacyDoc(file, mediaOutputDir)
         }
         if (isZipArchive(file)) {
             val entries = unzipFileEntries(file)
@@ -221,7 +241,7 @@ object OfficeDocumentEngine {
             }
         }
         val bytes = runCatching { file.readBytes() }.getOrElse { return listOf(RichBlock(text = "")) }
-        return readNonZipDocumentBytes(bytes)
+        return readNonZipDocumentBytes(bytes, mediaOutputDir)
     }
 
     fun readDocx(input: InputStream, mediaOutputDir: File? = null): List<RichBlock> {
@@ -231,10 +251,10 @@ object OfficeDocumentEngine {
         if (entries.isNotEmpty()) {
             return readDocxFromEntries(entries, mediaOutputDir)
         }
-        return readNonZipDocumentBytes(rawBytes)
+        return readNonZipDocumentBytes(rawBytes, mediaOutputDir)
     }
 
-    private fun readNonZipDocumentBytes(rawBytes: ByteArray): List<RichBlock> {
+    private fun readNonZipDocumentBytes(rawBytes: ByteArray, mediaOutputDir: File? = null): List<RichBlock> {
         if (rawBytes.size >= 8) {
             val oleMagic = byteArrayOf(
                 0xD0.toByte(), 0xCF.toByte(), 0x11.toByte(), 0xE0.toByte(),
@@ -244,7 +264,7 @@ object OfficeDocumentEngine {
                 val tmp = runCatching { File.createTempFile("doc_ole_", ".doc").apply { writeBytes(rawBytes) } }.getOrNull()
                 if (tmp != null) {
                     return try {
-                        LegacyAndArchiveFormatEngine.readLegacyDoc(tmp)
+                        LegacyAndArchiveFormatEngine.readLegacyDoc(tmp, mediaOutputDir)
                     } finally {
                         tmp.delete()
                     }
@@ -944,10 +964,11 @@ object OfficeDocumentEngine {
         val stylesPath = wbRels.firstOrNull {
             !it.isExternal && it.type.contains("styles", ignoreCase = true)
         }?.let { resolveZipTarget("xl/", it.target) } ?: "xl/styles.xml"
-        val parsedStyles = parseXlsxStyles(findTextEntry(entries, stylesPath))
+        val (parsedStyles, dateStyleFlags) = parseXlsxStylesWithDates(findTextEntry(entries, stylesPath))
 
         val workbookXml = findTextEntry(entries, "xl/workbook.xml")
         val sheetDefs = parseWorkbookSheets(workbookXml)
+        val namedRanges = parseWorkbookDefinedNames(workbookXml)
         val relById = wbRels.filter { !it.isExternal }.associateBy { it.id }
 
         val resolvedSheets = mutableListOf<Pair<String, String>>() // (sheetName, zipPath)
@@ -976,13 +997,21 @@ object OfficeDocumentEngine {
             }
         }
 
-        val sheets = resolvedSheets.map { (name, path) ->
+        val parsedSheets = resolvedSheets.map { (name, path) ->
             val xml = entries[path]?.toString(Charsets.UTF_8) ?: ""
-            parseXlsxSheetFull(name, xml, sharedStrings, parsedStyles)
+            val pivots = parseXlsxPivotTablesForSheet(path, entries)
+            parseXlsxSheetFull(name, xml, sharedStrings, parsedStyles, dateStyleFlags, pivots)
         }
-        return WorkbookData(
-            sheets.ifEmpty { listOf(SheetData("Sheet1", List(6) { List(4) { "" } })) }
+        val intermediateWb = WorkbookData(
+            sheets = parsedSheets.ifEmpty { listOf(SheetData("Sheet1", List(6) { List(4) { "" } })) },
+            namedRanges = namedRanges
         )
+        // Materialize empty native PivotTable target cells from source sheet when XLSX left sheet grid blank
+        val finalSheets = intermediateWb.sheets.map { sheet ->
+            if (sheet.pivotTables.isEmpty()) sheet
+            else materializeEmptyPivotRegions(sheet, intermediateWb)
+        }
+        return intermediateWb.copy(sheets = finalSheets)
     }
 
     fun readOds(input: InputStream): WorkbookData {
@@ -1212,9 +1241,15 @@ $sheetOverrides
         val sheetDefs = sheets.mapIndexed { i, s ->
             "<sheet name=\"${escapeXml(s.name)}\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>"
         }.joinToString("")
+        val definedNamesXml = if (workbook.namedRanges.isNotEmpty()) {
+            val items = workbook.namedRanges.entries.joinToString("") { (k, v) ->
+                "<definedName name=\"${escapeXml(k)}\">${escapeXml(v.removePrefix("="))}</definedName>"
+            }
+            "<definedNames>$items</definedNames>"
+        } else ""
         val workbookXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets>$sheetDefs</sheets></workbook>"""
+<sheets>$sheetDefs</sheets>$definedNamesXml</workbook>"""
 
         val stylesRelId = "rId${sheets.size + 1}"
         val wbRels = buildString {
@@ -1240,6 +1275,14 @@ $sheetOverrides
                 "<sheetViews><sheetView workbookViewId=\"0\"><pane$xSplit$ySplit topLeftCell=\"$topLeft\" state=\"frozen\"/></sheetView></sheetViews>"
             } else ""
 
+            val colsXml = if (sheet.colWidthsPx.isNotEmpty()) {
+                val colTags = sheet.colWidthsPx.entries.sortedBy { it.key }.joinToString("") { (cIdx, px) ->
+                    val excelWidth = ((px - 12).coerceAtLeast(36) / 7.5).coerceIn(5.0, 48.0)
+                    "<col min=\"${cIdx + 1}\" max=\"${cIdx + 1}\" width=\"${String.format(java.util.Locale.US, "%.2f", excelWidth)}\" customWidth=\"1\"/>"
+                }
+                "<cols>$colTags</cols>"
+            } else ""
+
             val rowsXml = buildString {
                 sheet.rows.forEachIndexed { rIdx, row ->
                     append("<row r=\"${rIdx + 1}\">")
@@ -1247,14 +1290,23 @@ $sheetOverrides
                         val ref = "${colIndexToName(cIdx)}${rIdx + 1}"
                         val stIdx = sheet.cellStyles["$rIdx:$cIdx"]?.let { styleToIndex[it] } ?: 0
                         val sAttr = if (stIdx > 0) " s=\"$stIdx\"" else ""
+                        val preservedFormula = sheet.cellFormulas["$rIdx:$cIdx"]
                         when {
                             rawVal.startsWith("=") -> {
-                                val evaluated = evaluateCell(rawVal, sheet, workbook)
+                                val evaluated = ExcelProEngine.evaluateCell(rawVal, sheet, workbook, 0, rIdx, cIdx)
                                 val numVal = evaluated.toDoubleOrNull()
                                 if (numVal != null) {
                                     append("<c r=\"$ref\"$sAttr><f>${escapeXml(rawVal.drop(1))}</f><v>$evaluated</v></c>")
                                 } else {
                                     append("<c r=\"$ref\"$sAttr t=\"str\"><f>${escapeXml(rawVal.drop(1))}</f><v>${escapeXml(evaluated)}</v></c>")
+                                }
+                            }
+                            preservedFormula != null && preservedFormula.startsWith("=") -> {
+                                val numVal = rawVal.toDoubleOrNull()
+                                if (numVal != null) {
+                                    append("<c r=\"$ref\"$sAttr><f>${escapeXml(preservedFormula.drop(1))}</f><v>$rawVal</v></c>")
+                                } else {
+                                    append("<c r=\"$ref\"$sAttr t=\"str\"><f>${escapeXml(preservedFormula.drop(1))}</f><v>${escapeXml(rawVal)}</v></c>")
                                 }
                             }
                             rawVal.toDoubleOrNull() != null -> {
@@ -1275,7 +1327,7 @@ $sheetOverrides
             } else ""
 
             generatedFiles["xl/worksheets/sheet${idx + 1}.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">$sheetViewsXml<sheetData>$rowsXml</sheetData>$mergeXml</worksheet>"""
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">$sheetViewsXml$colsXml<sheetData>$rowsXml</sheetData>$mergeXml</worksheet>"""
         }
 
         ZipOutputStream(output).use { zos ->
@@ -1320,6 +1372,9 @@ $sheetOverrides
 
     fun readPptxFile(file: File, mediaOutputDir: File? = null): SlideDeckData {
         if (!file.exists() || file.length() == 0L) return SlideDeckData(listOf(SlideItem(title = "Slide 1", body = "")))
+        if (LegacyAndArchiveFormatEngine.isOle2Binary(file)) {
+            return LegacyAndArchiveFormatEngine.readLegacyPpt(file, mediaOutputDir)
+        }
         if (isZipArchive(file)) {
             val entries = unzipFileEntries(file)
             if (entries.isNotEmpty()) {
@@ -1742,13 +1797,16 @@ $slideOverrides
         return result
     }
 
-    private fun parseXlsxStyles(xml: String?): List<CellStyle> {
-        if (xml.isNullOrBlank()) return emptyList()
+    private fun parseXlsxStyles(xml: String?): List<CellStyle> = parseXlsxStylesWithDates(xml).first
+
+    private fun parseXlsxStylesWithDates(xml: String?): Pair<List<CellStyle>, List<Boolean>> {
+        if (xml.isNullOrBlank()) return emptyList<CellStyle>() to emptyList()
         val fontsBold = mutableListOf<Boolean>()
         val fontsItalic = mutableListOf<Boolean>()
         val fillsHex = mutableListOf<String>()
         val numFmtCodes = mutableMapOf<Int, String>()
         val styles = mutableListOf<CellStyle>()
+        val dateFlags = mutableListOf<Boolean>()
 
         runCatching {
             val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
@@ -1815,6 +1873,10 @@ $slideOverrides
                             }
                             "xf" -> if (inCellXfs) {
                                 val code = numFmtCodes[curXfNumFmtId].orEmpty()
+                                val cleanCode = code.replace(Regex("\"[^\"]*\""), "").replace(Regex("\\[[^\\]]*]"), "").lowercase()
+                                val isDate = curXfNumFmtId in 14..22 || curXfNumFmtId in 45..47 ||
+                                    (cleanCode.isNotEmpty() && !cleanCode.contains("#") && !cleanCode.contains("0.00") &&
+                                        (cleanCode.contains("yy") || (cleanCode.contains("dd") && cleanCode.contains("mm"))))
                                 val fmt = when {
                                     curXfNumFmtId == 9 || curXfNumFmtId == 10 || "%" in code -> CellNumberFormat.PERCENT
                                     "₴" in code || "UAH" in code -> CellNumberFormat.CURRENCY_UAH
@@ -1832,6 +1894,7 @@ $slideOverrides
                                         numberFormat = fmt
                                     )
                                 )
+                                dateFlags.add(isDate)
                             }
                             "cellXfs" -> inCellXfs = false
                         }
@@ -1840,7 +1903,7 @@ $slideOverrides
                 parser.next()
             }
         }
-        return styles
+        return styles to dateFlags
     }
 
     private fun buildXlsxStylesXml(styles: List<CellStyle>): String {
@@ -1962,15 +2025,272 @@ $slideOverrides
         return sheets
     }
 
+    private fun parseWorkbookDefinedNames(xml: String?): Map<String, String> {
+        if (xml.isNullOrBlank()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        runCatching {
+            val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
+            parser.setInput(StringReader(xml))
+            var curName: String? = null
+            var curHidden = false
+            val buf = StringBuilder()
+            while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+                when (parser.eventType) {
+                    XmlPullParser.START_TAG -> {
+                        if (parser.name.substringAfter(':') == "definedName") {
+                            val nameAttr = attr(parser, "name").trim()
+                            curHidden = attr(parser, "hidden") == "1"
+                            if (nameAttr.isNotEmpty() && !nameAttr.startsWith("_xlnm.", true)) {
+                                curName = nameAttr
+                                buf.clear()
+                            } else {
+                                curName = null
+                            }
+                        }
+                    }
+                    XmlPullParser.TEXT -> {
+                        if (curName != null) buf.append(parser.text.orEmpty())
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (parser.name.substringAfter(':') == "definedName" && curName != null) {
+                            val expr = buf.toString().trim()
+                            if (!curHidden && expr.isNotEmpty() && !expr.startsWith("#REF!", true)) {
+                                map[curName!!] = expr
+                            }
+                            curName = null
+                        }
+                    }
+                }
+                parser.next()
+            }
+        }
+        return map
+    }
+
+    private fun parseXlsxPivotTablesForSheet(
+        sheetPath: String,
+        entries: Map<String, ByteArray>
+    ): List<NativePivotTableInfo> {
+        val dir = sheetPath.substringBeforeLast('/', "")
+        val fileName = sheetPath.substringAfterLast('/')
+        val relPath = if (dir.isNotEmpty()) "$dir/_rels/$fileName.rels" else "_rels/$fileName.rels"
+        val sheetRels = parseRelationshipsFull(findTextEntry(entries, relPath))
+        val pivotRelTargets = sheetRels.filter {
+            !it.isExternal && (it.type.contains("pivotTable", ignoreCase = true) ||
+                it.target.contains("pivotTable", ignoreCase = true))
+        }
+        if (pivotRelTargets.isEmpty()) return emptyList()
+
+        val result = mutableListOf<NativePivotTableInfo>()
+        pivotRelTargets.forEach { rel ->
+            val baseDir = if (dir.isNotEmpty()) "$dir/" else ""
+            val ptPath = resolveZipTarget(baseDir, rel.target)
+            val ptXml = findTextEntry(entries, ptPath) ?: return@forEach
+
+            // Follow pivotTable rels -> pivotCacheDefinition for source sheet/range + cache field names
+            val ptDir = ptPath.substringBeforeLast('/', "")
+            val ptFile = ptPath.substringAfterLast('/')
+            val ptRelPath = if (ptDir.isNotEmpty()) "$ptDir/_rels/$ptFile.rels" else "_rels/$ptFile.rels"
+            val ptRels = parseRelationshipsFull(findTextEntry(entries, ptRelPath))
+            val cacheDefTarget = ptRels.firstOrNull {
+                !it.isExternal && (it.type.contains("pivotCacheDefinition", ignoreCase = true) ||
+                    it.target.contains("pivotCacheDefinition", ignoreCase = true))
+            }?.target
+
+            var sourceSheet = ""
+            var sourceRef = ""
+            val cacheFieldNames = mutableListOf<String>()
+            if (!cacheDefTarget.isNullOrBlank()) {
+                val cachePath = resolveZipTarget(if (ptDir.isNotEmpty()) "$ptDir/" else "", cacheDefTarget)
+                val cacheXml = findTextEntry(entries, cachePath)
+                if (!cacheXml.isNullOrBlank()) {
+                    runCatching {
+                        val cp = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
+                        cp.setInput(StringReader(cacheXml))
+                        while (cp.eventType != XmlPullParser.END_DOCUMENT) {
+                            if (cp.eventType == XmlPullParser.START_TAG) {
+                                when (cp.name.substringAfter(':')) {
+                                    "worksheetSource" -> {
+                                        sourceSheet = attr(cp, "sheet").ifBlank { sourceSheet }
+                                        sourceRef = attr(cp, "ref").ifBlank { sourceRef }
+                                    }
+                                    "cacheField" -> {
+                                        cacheFieldNames.add(attr(cp, "name"))
+                                    }
+                                }
+                            }
+                            cp.next()
+                        }
+                    }
+                }
+            }
+
+            var ptName = "PivotTable"
+            var locationRef = ""
+            val rowIdxList = mutableListOf<Int>()
+            val colIdxList = mutableListOf<Int>()
+            val dataIdxList = mutableListOf<Int>()
+            val pageIdxList = mutableListOf<Int>()
+            val dataLabels = mutableListOf<String>()
+            var agg = PivotAggregation.SUM
+
+            runCatching {
+                val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
+                parser.setInput(StringReader(ptXml))
+                var section = ""
+                while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+                    when (parser.eventType) {
+                        XmlPullParser.START_TAG -> {
+                            when (val tag = parser.name.substringAfter(':')) {
+                                "pivotTableDefinition" -> {
+                                    ptName = attr(parser, "name").ifBlank { ptName }
+                                }
+                                "location" -> {
+                                    locationRef = attr(parser, "ref").ifBlank { locationRef }
+                                }
+                                "rowFields", "colFields", "pageFields", "dataFields" -> section = tag
+                                "field" -> {
+                                    val x = attr(parser, "x").toIntOrNull()
+                                    if (x != null && x >= 0) {
+                                        when (section) {
+                                            "rowFields" -> rowIdxList.add(x)
+                                            "colFields" -> colIdxList.add(x)
+                                        }
+                                    }
+                                }
+                                "pageField" -> {
+                                    val fld = attr(parser, "fld").toIntOrNull()
+                                    if (fld != null && fld >= 0) pageIdxList.add(fld)
+                                }
+                                "dataField" -> {
+                                    val fld = attr(parser, "fld").toIntOrNull()
+                                    if (fld != null && fld >= 0) dataIdxList.add(fld)
+                                    attr(parser, "name").takeIf { it.isNotBlank() }?.let { dataLabels.add(it) }
+                                    val sub = attr(parser, "subtotal").lowercase()
+                                    agg = when (sub) {
+                                        "count", "countnums" -> PivotAggregation.COUNT
+                                        "average" -> PivotAggregation.AVERAGE
+                                        "min" -> PivotAggregation.MIN
+                                        "max" -> PivotAggregation.MAX
+                                        else -> PivotAggregation.SUM
+                                    }
+                                }
+                            }
+                        }
+                        XmlPullParser.END_TAG -> {
+                            when (parser.name.substringAfter(':')) {
+                                "rowFields", "colFields", "pageFields", "dataFields" -> section = ""
+                            }
+                        }
+                    }
+                    parser.next()
+                }
+            }
+
+            fun resolveNames(indices: List<Int>): List<String> =
+                indices.map { idx -> cacheFieldNames.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: colIndexToName(idx) }
+
+            val fullSourceRef = if (sourceSheet.isNotBlank() && sourceRef.isNotBlank()) {
+                "$sourceSheet!$sourceRef"
+            } else sourceRef
+
+            result.add(
+                NativePivotTableInfo(
+                    name = ptName,
+                    ref = locationRef,
+                    sourceSheet = sourceSheet,
+                    sourceRef = fullSourceRef,
+                    rowFields = resolveNames(rowIdxList),
+                    columnFields = resolveNames(colIdxList),
+                    dataFields = if (dataLabels.isNotEmpty() && dataIdxList.isEmpty()) dataLabels else resolveNames(dataIdxList),
+                    pageFields = resolveNames(pageIdxList),
+                    rowFieldIndices = rowIdxList,
+                    colFieldIndices = colIdxList,
+                    dataFieldIndices = dataIdxList,
+                    aggregation = agg
+                )
+            )
+        }
+        return result
+    }
+
+    private fun materializeEmptyPivotRegions(sheet: SheetData, workbook: WorkbookData): SheetData {
+        var mutableGrid: MutableList<MutableList<String>>? = null
+        var mutableStyles: MutableMap<String, CellStyle>? = null
+
+        sheet.pivotTables.forEach { pivot ->
+            val topLeft = pivot.ref.substringBefore(':').ifBlank { "A1" }
+            val m = Regex("^\\$?([A-Za-z]+)\\$?(\\d+)$").matchEntire(topLeft.trim()) ?: return@forEach
+            val startCol = colNameToIndex(m.groupValues[1])
+            val startRow = (m.groupValues[2].toIntOrNull()?.minus(1) ?: 0).coerceAtLeast(0)
+
+            val endCell = pivot.ref.substringAfter(':', topLeft)
+            val mEnd = Regex("^\\$?([A-Za-z]+)\\$?(\\d+)$").matchEntire(endCell.trim())
+            val endCol = mEnd?.let { colNameToIndex(it.groupValues[1]) } ?: (startCol + 3)
+            val endRow = mEnd?.let { (it.groupValues[2].toIntOrNull()?.minus(1) ?: startRow) } ?: (startRow + 5)
+
+            var hasAnyValue = false
+            for (r in startRow..minOf(endRow, sheet.rows.lastIndex)) {
+                for (c in startCol..endCol) {
+                    if (sheet.rows.getOrNull(r)?.getOrNull(c)?.isNotBlank() == true) {
+                        hasAnyValue = true
+                        break
+                    }
+                }
+                if (hasAnyValue) break
+            }
+            if (!hasAnyValue) {
+                val computed = ExcelProEngine.buildPivotFromNativeMeta(pivot, workbook, sheet, isUk = false)
+                if (computed.rows.isNotEmpty()) {
+                    val grid = mutableGrid ?: sheet.rows.map { it.toMutableList() }.toMutableList().also { mutableGrid = it }
+                    val st = mutableStyles ?: sheet.cellStyles.toMutableMap().also { mutableStyles = it }
+                    val allRows = buildList {
+                        add(computed.headers)
+                        addAll(computed.rows)
+                        if (computed.grandTotalRow.isNotEmpty()) add(computed.grandTotalRow)
+                    }
+                    val neededRows = startRow + allRows.size
+                    val neededCols = maxOf(
+                        grid.maxOfOrNull { it.size } ?: 4,
+                        startCol + (allRows.maxOfOrNull { it.size } ?: 1)
+                    )
+                    while (grid.size < neededRows) grid.add(MutableList(neededCols) { "" })
+                    grid.forEach { r -> while (r.size < neededCols) r.add("") }
+                    allRows.forEachIndexed { rOff, pRow ->
+                        val rr = startRow + rOff
+                        pRow.forEachIndexed { cOff, valStr ->
+                            val cc = startCol + cOff
+                            grid[rr][cc] = valStr
+                            if (rOff == 0) {
+                                st["$rr:$cc"] = CellStyle(bold = true, fillColorHex = "#E8DFD1")
+                            } else if (rOff == allRows.lastIndex && computed.grandTotalRow.isNotEmpty()) {
+                                st["$rr:$cc"] = CellStyle(bold = true, fillColorHex = "#F3E5D8")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return if (mutableGrid != null) {
+            sheet.copy(rows = mutableGrid!!, cellStyles = mutableStyles ?: sheet.cellStyles)
+        } else sheet
+    }
+
     private fun parseXlsxSheetFull(
         name: String,
         xml: String,
         sharedStrings: List<String>,
-        parsedStyles: List<CellStyle>
+        parsedStyles: List<CellStyle>,
+        dateStyleFlags: List<Boolean> = emptyList(),
+        pivotTables: List<NativePivotTableInfo> = emptyList()
     ): SheetData {
         val grid = mutableMapOf<Int, MutableMap<Int, String>>()
         val cellStyles = mutableMapOf<String, CellStyle>()
+        val cachedValues = mutableMapOf<String, String>()
+        val cellFormulas = mutableMapOf<String, String>()
+        val colWidthsPx = mutableMapOf<Int, Int>()
         val mergedCells = mutableListOf<String>()
+        val sharedFormulaMasters = mutableMapOf<Int, Triple<Int, Int, String>>() // si -> (masterRow, masterCol, formulaBody)
         var freezeRow = false
         var freezeCol = false
         var maxDataRow = 5
@@ -1986,6 +2306,8 @@ $slideOverrides
             var cellStyleIdx = -1
             var inCell = false
             var inFormula = false
+            var formulaType = ""
+            var formulaSi: Int? = null
             var inVal = false
             var inInlineText = false
             var skipDepth = 0
@@ -2002,6 +2324,17 @@ $slideOverrides
                             skipDepth = 1
                         } else {
                             when (tag) {
+                                "col" -> {
+                                    val minC = (attr(parser, "min").toIntOrNull()?.minus(1) ?: -1)
+                                    val maxC = (attr(parser, "max").toIntOrNull()?.minus(1) ?: minC)
+                                    val w = attr(parser, "width").toDoubleOrNull()
+                                    if (minC in 0..255 && w != null && w > 0.5) {
+                                        val px = (w * 7.5 + 12.0).toInt().coerceIn(72, 260)
+                                        for (cIdx in minC..maxC.coerceAtMost(255)) {
+                                            colWidthsPx[cIdx] = px
+                                        }
+                                    }
+                                }
                                 "pane" -> {
                                     val ys = attr(parser, "ySplit").toDoubleOrNull() ?: 0.0
                                     val xs = attr(parser, "xSplit").toDoubleOrNull() ?: 0.0
@@ -2029,10 +2362,16 @@ $slideOverrides
                                     nextColInRow = currentCol + 1
                                     cellType = attr(parser, "t")
                                     cellStyleIdx = attr(parser, "s").toIntOrNull() ?: -1
+                                    formulaType = ""
+                                    formulaSi = null
                                     formulaBuf.clear()
                                     valueBuf.clear()
                                 }
-                                "f" -> if (inCell) inFormula = true
+                                "f" -> if (inCell) {
+                                    inFormula = true
+                                    formulaType = attr(parser, "t")
+                                    formulaSi = attr(parser, "si").toIntOrNull()
+                                }
                                 "v" -> if (inCell) inVal = true
                                 "t" -> if (inCell) inInlineText = true
                             }
@@ -2058,8 +2397,23 @@ $slideOverrides
                                 "t" -> inInlineText = false
                                 "c" -> if (inCell) {
                                     inCell = false
-                                    val rawFormulaText = formulaBuf.toString().trim()
+                                    var rawFormulaText = formulaBuf.toString().trim()
+                                    val si = formulaSi
+                                    if (formulaType.equals("shared", true) && si != null) {
+                                        if (rawFormulaText.isNotEmpty()) {
+                                            sharedFormulaMasters[si] = Triple(currentRow, currentCol, rawFormulaText)
+                                        } else {
+                                            sharedFormulaMasters[si]?.let { (mr, mc, baseExpr) ->
+                                                rawFormulaText = ExcelProEngine.shiftFormulaReferences(
+                                                    baseExpr,
+                                                    currentRow - mr,
+                                                    currentCol - mc
+                                                )
+                                            }
+                                        }
+                                    }
                                     val rawValText = valueBuf.toString()
+                                    val isDateStyled = cellStyleIdx in dateStyleFlags.indices && dateStyleFlags[cellStyleIdx]
                                     val cachedDisplay = when (cellType) {
                                         "s" -> {
                                             val idx = rawValText.trim().toIntOrNull()
@@ -2070,16 +2424,27 @@ $slideOverrides
                                             "0", "false", "FALSE" -> "FALSE"
                                             else -> rawValText
                                         }
-                                        else -> rawValText
+                                        "inlineStr", "str", "e" -> rawValText
+                                        else -> {
+                                            val serialNum = if (isDateStyled) rawValText.trim().toDoubleOrNull() else null
+                                            if (serialNum != null) ExcelProEngine.excelSerialToIsoDate(serialNum) else rawValText
+                                        }
                                     }
                                     val formulaCandidate = if (rawFormulaText.isNotEmpty()) "=$rawFormulaText" else null
+                                    val canEval = formulaCandidate != null && ExcelProEngine.canEvaluateFormula(formulaCandidate)
                                     val resolved = when {
-                                        formulaCandidate != null && ExcelProEngine.canEvaluateFormula(formulaCandidate) -> formulaCandidate
+                                        canEval -> formulaCandidate!!
                                         formulaCandidate != null && cachedDisplay.isNotEmpty() -> cachedDisplay
                                         formulaCandidate != null -> formulaCandidate
                                         else -> cachedDisplay
                                     }
-                                    if (currentRow in 0..2500 && currentCol in 0..64) {
+                                    if (currentRow in 0..10_000 && currentCol in 0..255) {
+                                        if (formulaCandidate != null && cachedDisplay.isNotEmpty()) {
+                                            cachedValues["$currentRow:$currentCol"] = cachedDisplay
+                                        }
+                                        if (formulaCandidate != null && !canEval && cachedDisplay.isNotEmpty()) {
+                                            cellFormulas["$currentRow:$currentCol"] = formulaCandidate
+                                        }
                                         if (resolved.isNotEmpty()) {
                                             grid.getOrPut(currentRow) { mutableMapOf() }[currentCol] = resolved
                                             if (currentRow > maxDataRow) maxDataRow = currentRow
@@ -2109,7 +2474,11 @@ $slideOverrides
             cellStyles = cellStyles,
             freezeHeaderRow = freezeRow,
             freezeFirstCol = freezeCol,
-            mergedCells = mergedCells
+            mergedCells = mergedCells,
+            cachedValues = cachedValues,
+            cellFormulas = cellFormulas,
+            colWidthsPx = colWidthsPx,
+            pivotTables = pivotTables
         )
     }
 

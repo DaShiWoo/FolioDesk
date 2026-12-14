@@ -111,22 +111,46 @@ object WordHeavyHtmlEngine {
         val styleNames: Map<String, String>,
         val numberingByNumId: Map<String, Map<Int, NumLevelDef>>,
         val mediaOutputDir: File,
-        val docBaseDir: String = "word"
+        val docBaseDir: String = "word",
+        val defaultNormalStyleId: String? = null
     ) {
         private val resolvedCache = HashMap<String, WordParaStyle>()
         private val numCounters = HashMap<Pair<String, Int>, Int>()
 
+        fun withPartRels(partPath: String): WordContext {
+            val baseDir = partPath.substringBeforeLast('/', docBaseDir)
+            val relsKey = "$baseDir/_rels/${partPath.substringAfterLast('/')}.rels"
+            val partRels = OfficeDocumentEngine.parseRelationshipsForPpt(OfficeDocumentEngine.findTextEntry(entries, relsKey))
+                .filter { !it.isExternal }
+                .associate { it.id to it.target }
+            if (partRels.isEmpty() && baseDir == docBaseDir) return this
+            return WordContext(
+                entries = entries,
+                relById = if (partRels.isNotEmpty()) partRels else relById,
+                themeColors = themeColors,
+                defaultParaStyle = defaultParaStyle,
+                defaultRunStyle = defaultRunStyle,
+                rawStyles = rawStyles,
+                styleNames = styleNames,
+                numberingByNumId = numberingByNumId,
+                mediaOutputDir = mediaOutputDir,
+                docBaseDir = baseDir,
+                defaultNormalStyleId = defaultNormalStyleId
+            )
+        }
+
         fun resolveStyle(styleId: String?, depth: Int = 0): WordParaStyle {
-            if (styleId.isNullOrBlank() || depth > 12) return defaultParaStyle
-            resolvedCache[styleId]?.let { return it }
-            val raw = rawStyles[styleId] ?: return defaultParaStyle
-            val parent = if (raw.basedOn.isNotBlank() && raw.basedOn != styleId) {
+            val effectiveId = styleId?.takeIf { it.isNotBlank() } ?: defaultNormalStyleId
+            if (effectiveId.isNullOrBlank() || depth > 12) return defaultParaStyle
+            resolvedCache[effectiveId]?.let { return it }
+            val raw = rawStyles[effectiveId] ?: return defaultParaStyle
+            val parent = if (raw.basedOn.isNotBlank() && raw.basedOn != effectiveId) {
                 resolveStyle(raw.basedOn, depth + 1)
             } else {
                 defaultParaStyle
             }
             val merged = raw.mergeOver(parent)
-            resolvedCache[styleId] = merged
+            resolvedCache[effectiveId] = merged
             return merged
         }
 
@@ -201,7 +225,8 @@ object WordHeavyHtmlEngine {
         } else ""
 
         if (headSample.startsWith("{\\rtf")) {
-            val blocks = OfficeDocumentEngine.readRtf(OfficeDocumentEngine.decodeTextBytes(rawBytes))
+            val rtfText = OfficeDocumentEngine.decodeTextBytes(rawBytes)
+            val blocks = OfficeDocumentEngine.readRtf(rtfText)
             return wrapWordPaperHtml(
                 bodyHtml = richBlocksToHtml(blocks),
                 isDarkUi = isDarkUi,
@@ -232,11 +257,19 @@ object WordHeavyHtmlEngine {
             return wrapWordPaperHtml(richBlocksToHtml(blocks), isDarkUi = isDarkUi, fontProfile = fontProfile, customFontPath = customFontPath)
         }
 
-        // Binary OLE2 .doc via Apache POI HWPF / HWPFOld
+        // Binary OLE2 .doc via Apache POI HWPF / HWPFOld (with exact section geometry & margins)
         if (LegacyAndArchiveFormatEngine.isOle2Binary(file)) {
-            val poiHtml = ApachePoiLegacyEngine.readDocOriginalHtml(file, mediaDir)
-            if (!poiHtml.isNullOrBlank()) {
-                return wrapWordPaperHtml(poiHtml, isDarkUi = isDarkUi, fontProfile = fontProfile, customFontPath = customFontPath)
+            val poiDoc = ApachePoiLegacyEngine.readDocOriginalDocument(file, mediaDir)
+            if (poiDoc != null && poiDoc.bodyHtml.isNotBlank()) {
+                return wrapWordPaperHtml(
+                    bodyHtml = poiDoc.bodyHtml,
+                    isDarkUi = isDarkUi,
+                    fontProfile = fontProfile,
+                    customFontPath = customFontPath,
+                    pageWidthPt = poiDoc.pageWidthPt,
+                    isLandscape = poiDoc.isLandscape,
+                    marginCss = poiDoc.marginCss
+                )
             }
             val docBlocks = LegacyAndArchiveFormatEngine.readLegacyDoc(file, mediaDir)
             return wrapWordPaperHtml(
@@ -282,7 +315,7 @@ object WordHeavyHtmlEngine {
         val themeColors = OoxmlHeavyHelpers.parseThemeSchemeColors(themeDoc)
 
         val stylesDoc = OoxmlHeavyHelpers.parseDomEntry(entries, "word/styles.xml")
-        val (defPara, defRun, rawStyles, styleNames) = parseWordStyles(stylesDoc, themeColors)
+        val parsedStyles = parseWordStyles(stylesDoc, themeColors)
 
         val numDoc = OoxmlHeavyHelpers.parseDomEntry(entries, "word/numbering.xml")
         val numbering = parseWordNumbering(numDoc)
@@ -291,20 +324,21 @@ object WordHeavyHtmlEngine {
             entries = entries,
             relById = relMap,
             themeColors = themeColors,
-            defaultParaStyle = defPara,
-            defaultRunStyle = defRun,
-            rawStyles = rawStyles,
-            styleNames = styleNames,
+            defaultParaStyle = parsedStyles.defPara,
+            defaultRunStyle = parsedStyles.defRun,
+            rawStyles = parsedStyles.styles,
+            styleNames = parsedStyles.styleNames,
             numberingByNumId = numbering,
             mediaOutputDir = mediaDir,
-            docBaseDir = docBaseDir
+            docBaseDir = docBaseDir,
+            defaultNormalStyleId = parsedStyles.defaultNormalStyleId
         )
 
         val bodyEl = OoxmlHeavyHelpers.firstChild(docDom.documentElement, "body")
             ?: OoxmlHeavyHelpers.findDescendant(docDom.documentElement, "body")
             ?: return null
 
-        // Extract optional header / footer preview text
+        // Extract optional header / footer preview text using each part's own .rels
         val headerHtml = renderFirstHeaderOrFooterHtml(entries, prefix = "$docBaseDir/header", ctx = ctx, isHeader = true)
         val footerHtml = renderFirstHeaderOrFooterHtml(entries, prefix = "$docBaseDir/footer", ctx = ctx, isHeader = false)
 
@@ -324,6 +358,11 @@ object WordHeavyHtmlEngine {
         val contentSb = StringBuilder()
         if (headerHtml.isNotBlank()) contentSb.append(headerHtml)
         renderContainerChildren(bodyEl, ctx, contentSb, insideTable = false)
+
+        // Render Footnotes, Endnotes, and Comments so zero text is lost
+        val notesHtml = renderNotesAndCommentsHtml(entries, docBaseDir, ctx)
+        if (notesHtml.isNotBlank()) contentSb.append(notesHtml)
+
         if (footerHtml.isNotBlank()) contentSb.append(footerHtml)
 
         if (contentSb.isBlank()) {
@@ -358,12 +397,49 @@ object WordHeavyHtmlEngine {
             .firstOrNull { !it.endsWith("2.xml") || !entries.containsKey("${prefix}1.xml") }
             ?: return ""
         val doc = OoxmlHeavyHelpers.parseDomEntry(entries, candidateKey) ?: return ""
+        val partCtx = ctx.withPartRels(candidateKey)
         val innerSb = StringBuilder()
-        renderContainerChildren(doc.documentElement, ctx, innerSb, insideTable = false)
+        renderContainerChildren(doc.documentElement, partCtx, innerSb, insideTable = false)
         val html = innerSb.toString().trim()
         if (html.isBlank()) return ""
         val cls = if (isHeader) "doc-running-header" else "doc-running-footer"
         return "<div class=\"$cls\">$html</div>"
+    }
+
+    private fun renderNotesAndCommentsHtml(
+        entries: Map<String, ByteArray>,
+        docBaseDir: String,
+        ctx: WordContext
+    ): String {
+        val sb = StringBuilder()
+        listOf(
+            "$docBaseDir/footnotes.xml" to "footnote",
+            "$docBaseDir/endnotes.xml" to "endnote",
+            "$docBaseDir/comments.xml" to "comment"
+        ).forEach { (partPath, itemTag) ->
+            val key = OfficeDocumentEngine.findEntryKey(entries, partPath) ?: return@forEach
+            val doc = OoxmlHeavyHelpers.parseDomEntry(entries, key) ?: return@forEach
+            val partCtx = ctx.withPartRels(key)
+            val items = OoxmlHeavyHelpers.childrenNamed(doc.documentElement, itemTag)
+            items.forEach { item ->
+                val noteId = OoxmlHeavyHelpers.attr(item, "id")
+                val type = OoxmlHeavyHelpers.attr(item, "type").lowercase()
+                // Skip separator / continuationSeparator placeholder nodes (id -1 or 0)
+                if (type == "separator" || type == "continuationseparator" || noteId == "-1" || noteId == "0") {
+                    return@forEach
+                }
+                val itemSb = StringBuilder()
+                renderContainerChildren(item, partCtx, itemSb, insideTable = false)
+                val rendered = itemSb.toString().trim()
+                if (rendered.isNotBlank()) {
+                    val label = if (noteId.isNotBlank()) "[$noteId] " else ""
+                    sb.append("<div class=\"doc-note-item\"><span class=\"doc-note-id\">$label</span>$rendered</div>")
+                }
+            }
+        }
+        val inner = sb.toString()
+        if (inner.isBlank()) return ""
+        return "<div class=\"doc-notes-section\"><div class=\"doc-notes-title\">Виноски та коментарі</div>$inner</div>"
     }
 
     private fun renderContainerChildren(
@@ -379,6 +455,22 @@ object WordHeavyHtmlEngine {
                 "sdt" -> {
                     val sdtContent = OoxmlHeavyHelpers.firstChild(child, "sdtContent")
                     if (sdtContent != null) renderContainerChildren(sdtContent, ctx, sb, insideTable)
+                }
+                "AlternateContent" -> {
+                    val choice = OoxmlHeavyHelpers.firstChild(child, "Choice")
+                    if (choice != null) {
+                        renderContainerChildren(choice, ctx, sb, insideTable)
+                    } else {
+                        OoxmlHeavyHelpers.firstChild(child, "Fallback")?.let {
+                            renderContainerChildren(it, ctx, sb, insideTable)
+                        }
+                    }
+                }
+                "oMathPara", "oMath" -> {
+                    val mathTxt = extractMathPlainText(child)
+                    if (mathTxt.isNotBlank()) {
+                        sb.append("<div class=\"doc-math\">${OoxmlHeavyHelpers.escapeHtml(mathTxt)}</div>")
+                    }
                 }
                 "altChunk" -> {
                     val rId = OoxmlHeavyHelpers.attr(child, "id")
@@ -400,7 +492,12 @@ object WordHeavyHtmlEngine {
                         }
                     }
                 }
-                "customXml", "smartTag" -> renderContainerChildren(child, ctx, sb, insideTable)
+                "del" -> Unit // Skip deleted tracked changes
+                "customXml", "smartTag", "ins", "bookmarkStart", "bookmarkEnd" -> {
+                    if (OoxmlHeavyHelpers.localName(child) in setOf("customXml", "smartTag", "ins")) {
+                        renderContainerChildren(child, ctx, sb, insideTable)
+                    }
+                }
             }
         }
     }
@@ -446,11 +543,41 @@ object WordHeavyHtmlEngine {
                         }
                     }
                     "hyperlink" -> processRunContainer(child, isHyperlink = true)
+                    "fldSimple" -> processRunContainer(child, isHyperlink = isHyperlink || OoxmlHeavyHelpers.attr(child, "instr").contains("HYPERLINK", true))
                     "sdt" -> {
                         val content = OoxmlHeavyHelpers.firstChild(child, "sdtContent")
                         if (content != null) processRunContainer(content, isHyperlink)
                     }
-                    "smartTag", "ins" -> processRunContainer(child, isHyperlink)
+                    "AlternateContent" -> {
+                        val choice = OoxmlHeavyHelpers.firstChild(child, "Choice")
+                        if (choice != null) processRunContainer(choice, isHyperlink)
+                        else OoxmlHeavyHelpers.firstChild(child, "Fallback")?.let { processRunContainer(it, isHyperlink) }
+                    }
+                    "oMathPara", "oMath" -> {
+                        val mathTxt = extractMathPlainText(child)
+                        if (mathTxt.isNotBlank()) {
+                            runsSb.append("<span class=\"doc-math-inline\">${OoxmlHeavyHelpers.escapeHtml(mathTxt)}</span>")
+                            hasVisibleChild = true
+                        }
+                    }
+                    "pict" -> {
+                        val pictSb = StringBuilder()
+                        renderVmlPictElement(child, ctx, pictSb)
+                        if (pictSb.isNotEmpty()) {
+                            runsSb.append(pictSb)
+                            hasVisibleChild = true
+                        }
+                    }
+                    "drawing" -> {
+                        val drawSb = StringBuilder()
+                        renderDrawingElement(child, ctx, drawSb)
+                        if (drawSb.isNotEmpty()) {
+                            runsSb.append(drawSb)
+                            hasVisibleChild = true
+                        }
+                    }
+                    "smartTag", "ins", "customXml" -> processRunContainer(child, isHyperlink)
+                    "del" -> Unit
                 }
             }
         }
@@ -541,32 +668,51 @@ object WordHeavyHtmlEngine {
 
         val sb = StringBuilder()
         var isOnlyPageBreak = false
-        for (child in OoxmlHeavyHelpers.childElements(rEl)) {
-            when (OoxmlHeavyHelpers.localName(child)) {
-                "t", "delText" -> {
-                    val txt = child.textContent ?: ""
-                    if (txt.isNotEmpty()) {
-                        sb.append(formatStyledSpan(OoxmlHeavyHelpers.escapeHtml(txt), eff, isHyperlink))
+        fun walkRunChildren(parentEl: Element) {
+            for (child in OoxmlHeavyHelpers.childElements(parentEl)) {
+                when (OoxmlHeavyHelpers.localName(child)) {
+                    "t" -> {
+                        val txt = child.textContent ?: ""
+                        if (txt.isNotEmpty()) {
+                            sb.append(formatStyledSpan(OoxmlHeavyHelpers.escapeHtml(txt), eff, isHyperlink))
+                        }
                     }
-                }
-                "tab" -> sb.append("<span class=\"doc-tab\">&emsp;&emsp;</span>")
-                "br" -> {
-                    val brType = OoxmlHeavyHelpers.attr(child, "type")
-                    if (brType.equals("page", true)) {
-                        if (sb.isEmpty()) isOnlyPageBreak = true
-                    } else {
-                        sb.append("<br/>")
+                    "sym" -> {
+                        val charCode = OoxmlHeavyHelpers.attr(child, "char").toIntOrNull(16)
+                        if (charCode != null && charCode >= 0x20) {
+                            val chStr = if (charCode in 0xF000..0xF0FF) "•" else charCode.toChar().toString()
+                            sb.append(formatStyledSpan(OoxmlHeavyHelpers.escapeHtml(chStr), eff, isHyperlink))
+                        }
                     }
-                }
-                "cr" -> sb.append("<br/>")
-                "drawing" -> {
-                    renderDrawingElement(child, ctx, sb)
-                }
-                "pict" -> {
-                    renderVmlPictElement(child, ctx, sb)
+                    "noBreakHyphen" -> sb.append(formatStyledSpan("&#8209;", eff, isHyperlink))
+                    "softHyphen" -> sb.append("&shy;")
+                    "tab" -> sb.append("<span class=\"doc-tab\">&emsp;&emsp;</span>")
+                    "br" -> {
+                        val brType = OoxmlHeavyHelpers.attr(child, "type")
+                        if (brType.equals("page", true)) {
+                            if (sb.isEmpty()) isOnlyPageBreak = true
+                        } else {
+                            sb.append("<br/>")
+                        }
+                    }
+                    "cr" -> sb.append("<br/>")
+                    "drawing" -> renderDrawingElement(child, ctx, sb)
+                    "pict" -> renderVmlPictElement(child, ctx, sb)
+                    "AlternateContent" -> {
+                        val choice = OoxmlHeavyHelpers.firstChild(child, "Choice")
+                        if (choice != null) walkRunChildren(choice)
+                        else OoxmlHeavyHelpers.firstChild(child, "Fallback")?.let { walkRunChildren(it) }
+                    }
+                    "oMathPara", "oMath" -> {
+                        val mathTxt = extractMathPlainText(child)
+                        if (mathTxt.isNotBlank()) {
+                            sb.append("<span class=\"doc-math-inline\">${OoxmlHeavyHelpers.escapeHtml(mathTxt)}</span>")
+                        }
+                    }
                 }
             }
         }
+        walkRunChildren(rEl)
         if (isOnlyPageBreak && sb.isEmpty()) return "\u000C"
         return sb.toString()
     }
@@ -606,33 +752,50 @@ object WordHeavyHtmlEngine {
         return if (css.isNotEmpty()) "<span style=\"$css\">$inner</span>" else inner
     }
 
+    private fun extractMathPlainText(mathEl: Element): String {
+        val parts = OoxmlHeavyHelpers.findAllDescendants(mathEl, "t").mapNotNull {
+            it.textContent?.takeIf { s -> s.isNotEmpty() }
+        }
+        return parts.joinToString(" ").trim()
+    }
+
     private fun renderDrawingElement(drawingEl: Element, ctx: WordContext, sb: StringBuilder) {
-        // 1. Check inline or anchor extent
         val extent = OoxmlHeavyHelpers.findDescendant(drawingEl, "extent")
         val cxPt = (OoxmlHeavyHelpers.attr(extent, "cx").toDoubleOrNull() ?: 0.0) / 12700.0
         val widthAttr = if (cxPt in 24.0..520.0) String.format(Locale.US, "width:%.1fpt;max-width:100%%;", cxPt) else "max-width:100%;"
 
-        // 2. Embedded raster image <a:blip>
-        val blip = OoxmlHeavyHelpers.findDescendant(drawingEl, "blip")
-        if (blip != null) {
+        // Render ALL embedded raster images inside inline/anchor/grouped drawings
+        val emittedRelIds = HashSet<String>()
+        OoxmlHeavyHelpers.findAllDescendants(drawingEl, "blip").forEach { blip ->
             val rId = OoxmlHeavyHelpers.attr(blip, "embed").ifBlank { OoxmlHeavyHelpers.attr(blip, "link") }
-            val target = ctx.relById[rId]
-            val uri = OoxmlHeavyHelpers.extractImageToMediaDir(
-                entries = ctx.entries,
-                baseDir = ctx.docBaseDir,
-                target = target,
-                fallbackFolder = "${ctx.docBaseDir}/media",
-                mediaOutputDir = ctx.mediaOutputDir,
-                prefix = "docx_img_${rId}"
-            )
-            if (uri.isNotEmpty()) {
-                sb.append("<span class=\"doc-img-inline\"><img src=\"${OoxmlHeavyHelpers.escapeHtml(uri)}\" style=\"${widthAttr}height:auto;\" alt=\"Image\"/></span>")
+            if (rId.isNotBlank() && emittedRelIds.add(rId)) {
+                val target = ctx.relById[rId]
+                val uri = OoxmlHeavyHelpers.extractImageToMediaDir(
+                    entries = ctx.entries,
+                    baseDir = ctx.docBaseDir,
+                    target = target,
+                    fallbackFolder = "${ctx.docBaseDir}/media",
+                    mediaOutputDir = ctx.mediaOutputDir,
+                    prefix = "docx_img_${rId}"
+                )
+                if (uri.isNotEmpty()) {
+                    sb.append("<span class=\"doc-img-inline\"><img src=\"${OoxmlHeavyHelpers.escapeHtml(uri)}\" style=\"${widthAttr}height:auto;\" alt=\"Image\"/></span>")
+                }
             }
         }
 
-        // 3. Embedded textbox <w:txbxContent> (shapes / callout boxes)
-        val txbx = OoxmlHeavyHelpers.findDescendant(drawingEl, "txbxContent")
-        if (txbx != null) {
+        // Render ALL textbox contents inside shapes/callouts/grouped drawings (avoid nested duplicates)
+        val allTxbx = OoxmlHeavyHelpers.findAllDescendants(drawingEl, "txbxContent")
+        val txbxSet = allTxbx.toSet()
+        allTxbx.filter { candidate ->
+            var p = candidate.parentNode
+            var nested = false
+            while (p != null && p != drawingEl) {
+                if (p in txbxSet) { nested = true; break }
+                p = p.parentNode
+            }
+            !nested
+        }.forEach { txbx ->
             val boxSb = StringBuilder()
             renderContainerChildren(txbx, ctx, boxSb, insideTable = false)
             if (boxSb.isNotBlank()) {
@@ -642,24 +805,25 @@ object WordHeavyHtmlEngine {
     }
 
     private fun renderVmlPictElement(pictEl: Element, ctx: WordContext, sb: StringBuilder) {
-        val imgData = OoxmlHeavyHelpers.findDescendant(pictEl, "imagedata")
-        if (imgData != null) {
+        val emittedRelIds = HashSet<String>()
+        OoxmlHeavyHelpers.findAllDescendants(pictEl, "imagedata").forEach { imgData ->
             val rId = OoxmlHeavyHelpers.attr(imgData, "id").ifBlank { OoxmlHeavyHelpers.attr(imgData, "href") }
-            val target = ctx.relById[rId]
-            val uri = OoxmlHeavyHelpers.extractImageToMediaDir(
-                entries = ctx.entries,
-                baseDir = ctx.docBaseDir,
-                target = target,
-                fallbackFolder = "${ctx.docBaseDir}/media",
-                mediaOutputDir = ctx.mediaOutputDir,
-                prefix = "docx_vml_${rId}"
-            )
-            if (uri.isNotEmpty()) {
-                sb.append("<span class=\"doc-img-inline\"><img src=\"${OoxmlHeavyHelpers.escapeHtml(uri)}\" style=\"max-width:100%;height:auto;\" alt=\"Image\"/></span>")
+            if (rId.isNotBlank() && emittedRelIds.add(rId)) {
+                val target = ctx.relById[rId]
+                val uri = OoxmlHeavyHelpers.extractImageToMediaDir(
+                    entries = ctx.entries,
+                    baseDir = ctx.docBaseDir,
+                    target = target,
+                    fallbackFolder = "${ctx.docBaseDir}/media",
+                    mediaOutputDir = ctx.mediaOutputDir,
+                    prefix = "docx_vml_${rId}"
+                )
+                if (uri.isNotEmpty()) {
+                    sb.append("<span class=\"doc-img-inline\"><img src=\"${OoxmlHeavyHelpers.escapeHtml(uri)}\" style=\"max-width:100%;height:auto;\" alt=\"Image\"/></span>")
+                }
             }
         }
-        val txbx = OoxmlHeavyHelpers.findDescendant(pictEl, "txbxContent")
-        if (txbx != null) {
+        OoxmlHeavyHelpers.findAllDescendants(pictEl, "txbxContent").forEach { txbx ->
             val boxSb = StringBuilder()
             renderContainerChildren(txbx, ctx, boxSb, insideTable = false)
             if (boxSb.isNotBlank()) sb.append("<div class=\"doc-textbox\">$boxSb</div>")
@@ -677,15 +841,85 @@ object WordHeavyHtmlEngine {
 
         val tblPr = OoxmlHeavyHelpers.firstChild(tblEl, "tblPr")
         val tblBorders = tblPr?.let { OoxmlHeavyHelpers.firstChild(it, "tblBorders") }
-        val insideBorderCss = parseTableInsideBorder(tblBorders, ctx.themeColors) ?: "1px solid #C8C4BC"
+        val defaultTopBdr = parseWordBorder(tblBorders, "top", ctx.themeColors)
+        val defaultBottomBdr = parseWordBorder(tblBorders, "bottom", ctx.themeColors)
+        val defaultLeftBdr = parseWordBorder(tblBorders, "left", ctx.themeColors)
+            ?: parseWordBorder(tblBorders, "start", ctx.themeColors)
+        val defaultRightBdr = parseWordBorder(tblBorders, "right", ctx.themeColors)
+            ?: parseWordBorder(tblBorders, "end", ctx.themeColors)
+        val defaultInsideH = parseWordBorder(tblBorders, "insideH", ctx.themeColors)
+        val defaultInsideV = parseWordBorder(tblBorders, "insideV", ctx.themeColors)
+        val fallbackBdr = "1px solid #C8C4BC"
+
         val tblShd = tblPr?.let { parseShadingCss(OoxmlHeavyHelpers.firstChild(it, "shd"), ctx.themeColors) }
+        val tblCellMar = tblPr?.let { OoxmlHeavyHelpers.firstChild(it, "tblCellMar") }
+        val defaultPadCss = parseCellMarginCss(tblCellMar) ?: "5pt 7pt"
 
         val rows = OoxmlHeavyHelpers.childrenNamed(tblEl, "tr")
         if (rows.isEmpty()) return
 
-        sb.append("<div class=\"doc-table-scroll\"><table class=\"doc-table\"")
-        if (tblShd != null) sb.append(" style=\"background-color:$tblShd;\"")
-        sb.append(">")
+        // Pre-compute logical grid occupancy to resolve exact vMerge rowspans
+        data class CellRenderInfo(
+            val tc: Element,
+            val colSpan: Int,
+            var rowSpan: Int,
+            val isVMergeCont: Boolean
+        )
+        val rowInfos = ArrayList<List<CellRenderInfo>>(rows.size)
+        val colStartGrid = ArrayList<Map<Int, CellRenderInfo>>(rows.size)
+        for (tr in rows) {
+            val cells = OoxmlHeavyHelpers.childrenNamed(tr, "tc")
+            val list = ArrayList<CellRenderInfo>(cells.size)
+            val colMap = HashMap<Int, CellRenderInfo>()
+            var logicalCol = 0
+            for (tc in cells) {
+                val tcPr = OoxmlHeavyHelpers.firstChild(tc, "tcPr")
+                val colSpan = tcPr?.let { OoxmlHeavyHelpers.firstChild(it, "gridSpan") }
+                    ?.let { OoxmlHeavyHelpers.attr(it, "val").toIntOrNull() }?.coerceAtLeast(1) ?: 1
+                val vMerge = tcPr?.let { OoxmlHeavyHelpers.firstChild(it, "vMerge") }
+                val vMergeVal = vMerge?.let { OoxmlHeavyHelpers.attr(it, "val").lowercase() }
+                val isCont = vMerge != null && vMergeVal != "restart"
+                val info = CellRenderInfo(tc, colSpan, 1, isCont)
+                list.add(info)
+                colMap[logicalCol] = info
+                logicalCol += colSpan
+            }
+            rowInfos.add(list)
+            colStartGrid.add(colMap)
+        }
+        // Accumulate rowspan upward into vMerge restart cells
+        for (rIdx in rows.indices) {
+            for ((colIdx, cellInfo) in colStartGrid[rIdx]) {
+                if (cellInfo.isVMergeCont) continue
+                val tcPr = OoxmlHeavyHelpers.firstChild(cellInfo.tc, "tcPr")
+                val vMerge = tcPr?.let { OoxmlHeavyHelpers.firstChild(it, "vMerge") }
+                if (vMerge != null && OoxmlHeavyHelpers.attr(vMerge, "val").equals("restart", true)) {
+                    var span = 1
+                    var nr = rIdx + 1
+                    while (nr < rows.size) {
+                        val below = colStartGrid[nr][colIdx]
+                        if (below != null && below.isVMergeCont) {
+                            span++
+                            nr++
+                        } else break
+                    }
+                    cellInfo.rowSpan = span
+                }
+            }
+        }
+
+        val tblJc = tblPr?.let { OoxmlHeavyHelpers.attr(OoxmlHeavyHelpers.firstChild(it, "jc"), "val").lowercase() }
+        val tblAlignCss = when (tblJc) {
+            "center" -> "margin-left:auto;margin-right:auto;"
+            "right", "end" -> "margin-left:auto;"
+            else -> ""
+        }
+        val tblInlineStyle = buildString {
+            if (tblShd != null) append("background-color:$tblShd;")
+            append(tblAlignCss)
+        }
+        val tblStyleAttr = if (tblInlineStyle.isNotEmpty()) " style=\"$tblInlineStyle\"" else ""
+        sb.append("<div class=\"doc-table-scroll\"><table class=\"doc-table\"$tblStyleAttr>")
 
         if (gridCols.isNotEmpty() && totalGridPt > 10.0) {
             sb.append("<colgroup>")
@@ -699,18 +933,18 @@ object WordHeavyHtmlEngine {
         for ((rIdx, tr) in rows.withIndex()) {
             val trPr = OoxmlHeavyHelpers.firstChild(tr, "trPr")
             val isHeaderRow = rIdx == 0 && trPr?.let { OoxmlHeavyHelpers.firstChild(it, "tblHeader") } != null
-            sb.append("<tr>")
-            val cells = OoxmlHeavyHelpers.childrenNamed(tr, "tc")
-            for (tc in cells) {
+            val trH = trPr?.let { OoxmlHeavyHelpers.firstChild(it, "trHeight") }
+                ?.let { OoxmlHeavyHelpers.attr(it, "val").toDoubleOrNull()?.div(20.0) }
+            val trStyle = if (trH != null && trH > 4.0) String.format(Locale.US, " style=\"height:%.1fpt;\"", trH) else ""
+            sb.append("<tr$trStyle>")
+
+            val infos = rowInfos[rIdx]
+            for ((cIdx, info) in infos.withIndex()) {
+                if (info.isVMergeCont) continue // Properly omitted because above cell holds rowspan!
+
+                val tc = info.tc
                 val tcPr = OoxmlHeavyHelpers.firstChild(tc, "tcPr")
-                val vMerge = tcPr?.let { OoxmlHeavyHelpers.firstChild(it, "vMerge") }
-                // Skip vMerge continuation cells (no val="restart") so table doesn't shift columns
-                if (vMerge != null && !OoxmlHeavyHelpers.attr(vMerge, "val").equals("restart", true)) {
-                    // Emit visually merged subtle empty placeholder or rely on gridSpan alignment
-                    // Simpler & safer in variable-row tables without complex rowspan lookahead: render empty cell with top border none
-                }
-                val colSpan = tcPr?.let { OoxmlHeavyHelpers.firstChild(it, "gridSpan") }
-                    ?.let { OoxmlHeavyHelpers.attr(it, "val").toIntOrNull() }?.coerceAtLeast(1) ?: 1
+                val tcBorders = tcPr?.let { OoxmlHeavyHelpers.firstChild(it, "tcBorders") }
                 val cellShd = tcPr?.let { parseShadingCss(OoxmlHeavyHelpers.firstChild(it, "shd"), ctx.themeColors) }
                 val vAlign = tcPr?.let { OoxmlHeavyHelpers.firstChild(it, "vAlign") }
                     ?.let { OoxmlHeavyHelpers.attr(it, "val").lowercase() }
@@ -720,15 +954,36 @@ object WordHeavyHtmlEngine {
                     else -> "top"
                 }
 
-                val cCss = StringBuilder("border:$insideBorderCss;vertical-align:$vAlignCss;")
-                if (vMerge != null && !OoxmlHeavyHelpers.attr(vMerge, "val").equals("restart", true)) {
-                    cCss.append("border-top-color:transparent;")
-                }
+                val bTop = parseWordBorder(tcBorders, "top", ctx.themeColors)
+                    ?: (if (rIdx == 0) defaultTopBdr else defaultInsideH)
+                    ?: (if (tblBorders == null) fallbackBdr else "none")
+                val bBottom = parseWordBorder(tcBorders, "bottom", ctx.themeColors)
+                    ?: (if (rIdx + info.rowSpan >= rows.size) defaultBottomBdr else defaultInsideH)
+                    ?: (if (tblBorders == null) fallbackBdr else "none")
+                val bLeft = parseWordBorder(tcBorders, "left", ctx.themeColors)
+                    ?: parseWordBorder(tcBorders, "start", ctx.themeColors)
+                    ?: (if (cIdx == 0) defaultLeftBdr else defaultInsideV)
+                    ?: (if (tblBorders == null) fallbackBdr else "none")
+                val bRight = parseWordBorder(tcBorders, "right", ctx.themeColors)
+                    ?: parseWordBorder(tcBorders, "end", ctx.themeColors)
+                    ?: (if (cIdx == infos.lastIndex) defaultRightBdr else defaultInsideV)
+                    ?: (if (tblBorders == null) fallbackBdr else "none")
+
+                val cellPad = tcPr?.let { OoxmlHeavyHelpers.firstChild(it, "tcMar") }
+                    ?.let { parseCellMarginCss(it) } ?: defaultPadCss
+
+                val cCss = StringBuilder(
+                    "border-top:$bTop;border-right:$bRight;border-bottom:$bBottom;border-left:$bLeft;" +
+                        "vertical-align:$vAlignCss;padding:$cellPad;"
+                )
                 if (cellShd != null) cCss.append("background-color:$cellShd;")
 
                 val tag = if (isHeaderRow) "th" else "td"
-                val spanAttr = if (colSpan > 1) " colspan=\"$colSpan\"" else ""
-                sb.append("<$tag$spanAttr style=\"$cCss\">")
+                val spanAttrs = buildString {
+                    if (info.colSpan > 1) append(" colspan=\"${info.colSpan}\"")
+                    if (info.rowSpan > 1) append(" rowspan=\"${info.rowSpan}\"")
+                }
+                sb.append("<$tag$spanAttrs style=\"$cCss\">")
                 renderContainerChildren(tc, ctx, sb, insideTable = true)
                 sb.append("</$tag>")
             }
@@ -745,7 +1000,8 @@ object WordHeavyHtmlEngine {
         val defPara: WordParaStyle,
         val defRun: WordRunStyle,
         val styles: Map<String, WordParaStyle>,
-        val styleNames: Map<String, String>
+        val styleNames: Map<String, String>,
+        val defaultNormalStyleId: String? = null
     )
 
     private fun parseWordStyles(doc: Document?, themeColors: Map<String, String>): ParsedStyleSheet {
@@ -766,8 +1022,14 @@ object WordHeavyHtmlEngine {
 
         val map = LinkedHashMap<String, WordParaStyle>()
         val names = LinkedHashMap<String, String>()
+        var defaultNormalId: String? = null
         for (st in OoxmlHeavyHelpers.childrenNamed(root, "style")) {
             val id = OoxmlHeavyHelpers.attr(st, "styleId").ifBlank { continue }
+            val stType = OoxmlHeavyHelpers.attr(st, "type")
+            val isDefault = OoxmlHeavyHelpers.attr(st, "default") == "1"
+            if (isDefault && stType.equals("paragraph", true)) {
+                defaultNormalId = id
+            }
             val name = OoxmlHeavyHelpers.attr(OoxmlHeavyHelpers.firstChild(st, "name"), "val")
             if (name.isNotBlank()) names[id] = name
             val basedOn = OoxmlHeavyHelpers.attr(OoxmlHeavyHelpers.firstChild(st, "basedOn"), "val")
@@ -777,7 +1039,7 @@ object WordHeavyHtmlEngine {
             val rStyle = parseRunProperties(rPr, themeColors)
             map[id] = pStyle.copy(basedOn = basedOn, runStyle = rStyle)
         }
-        return ParsedStyleSheet(defPara, defRun, map, names)
+        return ParsedStyleSheet(defPara, defRun, map, names, defaultNormalId)
     }
 
     private fun parseWordNumbering(doc: Document?): Map<String, Map<Int, NumLevelDef>> {
@@ -884,7 +1146,9 @@ object WordHeavyHtmlEngine {
             resolveWordColorCss(
                 valAttr = OoxmlHeavyHelpers.attr(colorEl, "val"),
                 themeColorAttr = OoxmlHeavyHelpers.attr(colorEl, "themeColor"),
-                themeColors = themeColors
+                themeColors = themeColors,
+                themeTintAttr = OoxmlHeavyHelpers.attr(colorEl, "themeTint"),
+                themeShadeAttr = OoxmlHeavyHelpers.attr(colorEl, "themeShade")
             )
         } else null
         val highlight = OoxmlHeavyHelpers.firstChild(rPr, "highlight")?.let {
@@ -918,7 +1182,9 @@ object WordHeavyHtmlEngine {
     private fun resolveWordColorCss(
         valAttr: String,
         themeColorAttr: String,
-        themeColors: Map<String, String>
+        themeColors: Map<String, String>,
+        themeTintAttr: String = "",
+        themeShadeAttr: String = ""
     ): String? {
         val hex = OoxmlHeavyHelpers.normalizeHex6(valAttr)
         if (hex.isNotEmpty() && !valAttr.equals("auto", true)) return hex
@@ -930,7 +1196,8 @@ object WordHeavyHtmlEngine {
                 "light2", "background2" -> "lt2"
                 else -> themeColorAttr
             }
-            return themeColors[mapped]
+            val base = themeColors[mapped] ?: return null
+            return OoxmlHeavyHelpers.applyWordTintShade(base, themeTintAttr, themeShadeAttr)
         }
         return null
     }
@@ -938,21 +1205,56 @@ object WordHeavyHtmlEngine {
     private fun parseShadingCss(shd: Element?, themeColors: Map<String, String>): String? {
         if (shd == null) return null
         val fill = OoxmlHeavyHelpers.attr(shd, "fill")
-        if (fill.equals("auto", true) || fill.equals("nil", true) || fill.isBlank()) return null
+        if (fill.equals("auto", true) || fill.equals("nil", true) || fill.isBlank()) {
+            val themeFill = OoxmlHeavyHelpers.attr(shd, "themeFill")
+            if (themeFill.isBlank()) return null
+            return resolveWordColorCss(
+                "",
+                themeFill,
+                themeColors,
+                OoxmlHeavyHelpers.attr(shd, "themeFillTint"),
+                OoxmlHeavyHelpers.attr(shd, "themeFillShade")
+            )
+        }
         val hex = OoxmlHeavyHelpers.normalizeHex6(fill)
         if (hex.isNotEmpty()) return hex
         val themeFill = OoxmlHeavyHelpers.attr(shd, "themeFill")
-        return resolveWordColorCss("", themeFill, themeColors)
+        return resolveWordColorCss(
+            "",
+            themeFill,
+            themeColors,
+            OoxmlHeavyHelpers.attr(shd, "themeFillTint"),
+            OoxmlHeavyHelpers.attr(shd, "themeFillShade")
+        )
     }
 
-    private fun parseTableInsideBorder(tblBorders: Element?, themeColors: Map<String, String>): String? {
-        if (tblBorders == null) return null
-        val b = OoxmlHeavyHelpers.firstChild(tblBorders, "insideH")
-            ?: OoxmlHeavyHelpers.firstChild(tblBorders, "top")
-            ?: return null
-        if (OoxmlHeavyHelpers.attr(b, "val").equals("none", true)) return "none"
+    private fun parseWordBorder(bordersEl: Element?, side: String, themeColors: Map<String, String>): String? {
+        if (bordersEl == null) return null
+        val b = OoxmlHeavyHelpers.firstChild(bordersEl, side) ?: return null
+        val v = OoxmlHeavyHelpers.attr(b, "val").lowercase()
+        if (v == "none" || v == "nil") return "none"
         val hex = resolveWordColorCss(OoxmlHeavyHelpers.attr(b, "color"), OoxmlHeavyHelpers.attr(b, "themeColor"), themeColors) ?: "#BDB9B0"
-        return "1px solid $hex"
+        val szPt = ((OoxmlHeavyHelpers.attr(b, "sz").toDoubleOrNull() ?: 4.0) / 8.0).coerceIn(0.6, 4.0)
+        val cssStyle = when (v) {
+            "dotted" -> "dotted"
+            "dashed", "dashsmallgap" -> "dashed"
+            "double" -> "double"
+            else -> "solid"
+        }
+        return String.format(Locale.US, "%.1fpt %s %s", szPt, cssStyle, hex)
+    }
+
+    private fun parseCellMarginCss(marEl: Element?): String? {
+        if (marEl == null) return null
+        fun sidePt(name: String, fallback: Double): Double {
+            val child = OoxmlHeavyHelpers.firstChild(marEl, name) ?: return fallback
+            return (OoxmlHeavyHelpers.attr(child, "w").toDoubleOrNull()?.div(20.0) ?: fallback).coerceIn(1.5, 24.0)
+        }
+        val t = sidePt("top", 4.0)
+        val r = sidePt("right", 6.0)
+        val b = sidePt("bottom", 4.0)
+        val l = sidePt("left", 6.0)
+        return String.format(Locale.US, "%.1fpt %.1fpt %.1fpt %.1fpt", t, r, b, l)
     }
 
     private fun highlightNameToCss(name: String): String? = when (name.lowercase()) {
@@ -1266,6 +1568,36 @@ pre {
   margin-top: 16pt;
   font-size: 9pt;
   color: $mutedColor;
+}
+.doc-notes-section {
+  border-top: 1px solid $borderColor;
+  margin-top: 16pt;
+  padding-top: 8pt;
+  font-size: 9.5pt;
+  color: $mutedColor;
+}
+.doc-notes-title {
+  font-weight: 700;
+  font-size: 9pt;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  margin-bottom: 6pt;
+}
+.doc-note-item { margin-bottom: 4pt; }
+.doc-note-id { font-weight: 700; color: $inkColor; }
+.doc-math {
+  font-family: 'Noto Serif', Georgia, serif;
+  font-style: italic;
+  text-align: center;
+  padding: 6pt 10pt;
+  margin: 6pt 0;
+  background: ${if (isDarkUi) "#23272E" else "#F7F5F1"};
+  border-radius: 4px;
+}
+.doc-math-inline {
+  font-family: 'Noto Serif', Georgia, serif;
+  font-style: italic;
+  padding: 0 3pt;
 }
 .doc-page-break {
   display: flex;

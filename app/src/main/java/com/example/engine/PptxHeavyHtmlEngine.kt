@@ -78,6 +78,20 @@ object PptxHeavyHtmlEngine {
         val lstStyles: Map<Int, LevelStyle>
     )
 
+    private data class TableStyleDef(
+        val wholeBg: String? = null,
+        val wholeFg: String? = null,
+        val firstRowBg: String? = null,
+        val firstRowFg: String? = null,
+        val lastRowBg: String? = null,
+        val lastRowFg: String? = null,
+        val band1Bg: String? = null,
+        val band2Bg: String? = null,
+        val firstColBg: String? = null,
+        val firstColFg: String? = null,
+        val borderCss: String? = null
+    )
+
     private data class PartContext(
         val zipPath: String,
         val baseDir: String,
@@ -90,7 +104,8 @@ object PptxHeavyHtmlEngine {
         val phByType: Map<String, PhEntry>,
         val titleStyles: Map<Int, LevelStyle> = emptyMap(),
         val bodyStyles: Map<Int, LevelStyle> = emptyMap(),
-        val otherStyles: Map<Int, LevelStyle> = emptyMap()
+        val otherStyles: Map<Int, LevelStyle> = emptyMap(),
+        val tableStyles: Map<String, TableStyleDef> = emptyMap()
     )
 
     fun buildPresentationHtml(
@@ -104,6 +119,7 @@ object PptxHeavyHtmlEngine {
             return wrapPresentationShell("<div class='empty-state'>Порожня презентація</div>", 960.0, 540.0, singleSlideIndex != null, isDarkUi)
         }
         if (!OfficeDocumentEngine.isZipArchive(file)) {
+            ApachePoiPptEngine.readPptOriginalHtml(file, mediaOutputDir, singleSlideIndex, isDarkUi)?.let { return it }
             val deck = LegacyAndArchiveFormatEngine.readLegacyPpt(file, mediaOutputDir)
             return buildLegacyDeckHtml(deck, singleSlideIndex, isDarkUi, fallbackTitle)
         }
@@ -141,6 +157,12 @@ object PptxHeavyHtmlEngine {
         val presDefaultStyles = presDoc?.documentElement?.let {
             OoxmlHeavyHelpers.firstChild(it, "defaultTextStyle")
         }?.let { parseListStyles(it, defaultThemeColors, emptyMap()) } ?: emptyMap()
+
+        // Table styles from ppt/tableStyles.xml
+        val tableStylesMap = parseTableStyles(
+            OoxmlHeavyHelpers.parseDomEntry(entries, OfficeDocumentEngine.findEntryKey(entries, "ppt/tableStyles.xml")),
+            defaultThemeColors
+        )
 
         val orderedSlideKeys = parseSlideOrder(presDoc, presRelById, entries)
         if (orderedSlideKeys.isEmpty()) {
@@ -202,7 +224,8 @@ object PptxHeavyHtmlEngine {
                 phByTypeIdx = emptyMap(),
                 phByIdx = emptyMap(),
                 phByType = emptyMap(),
-                otherStyles = presDefaultStyles
+                otherStyles = presDefaultStyles,
+                tableStyles = tableStylesMap
             )
 
             val renderedSlide = renderSingleSlideHtml(
@@ -323,7 +346,8 @@ object PptxHeavyHtmlEngine {
             ?.let { OoxmlHeavyHelpers.firstChild(it, "spTree") } ?: return emptyList()
         val out = mutableListOf<PhEntry>()
         for (child in OoxmlHeavyHelpers.childElements(spTree)) {
-            if (OoxmlHeavyHelpers.localName(child) != "sp") continue
+            val childTag = OoxmlHeavyHelpers.localName(child)
+            if (childTag != "sp" && childTag != "pic") continue
             val ph = findPhTag(child) ?: continue
             val rawType = OoxmlHeavyHelpers.attr(ph, "type").lowercase()
             val idx = OoxmlHeavyHelpers.attr(ph, "idx")
@@ -463,7 +487,7 @@ object PptxHeavyHtmlEngine {
                 }
                 "pic" -> {
                     if (isTemplateLayer && findPhTag(node) != null) continue
-                    renderPictureHtml(node, groupStack, entries, mediaOutputDir, ownerCtx, slideTag, sb)
+                    renderPictureHtml(node, groupStack, entries, mediaOutputDir, ownerCtx, layoutCtx, masterCtx, slideTag, sb)
                 }
                 "graphicFrame" -> {
                     renderGraphicFrameHtml(node, groupStack, entries, mediaOutputDir, ownerCtx, slideTag, sb)
@@ -580,7 +604,7 @@ object PptxHeavyHtmlEngine {
             ?: masterPh?.bodyProps
             ?: BodyProps()
 
-        // Cascading list styles: master txStyles -> master ph -> layout ph -> shape lstStyle
+        // Cascading list styles: presentation defaultTextStyle -> master txStyles -> master ph -> layout ph -> shape lstStyle
         val txMasterBucket = when (phType) {
             "title", "ctrtitle" -> masterCtx?.titleStyles ?: emptyMap()
             "body", "subtitle", "obj" -> masterCtx?.bodyStyles ?: emptyMap()
@@ -601,6 +625,7 @@ object PptxHeavyHtmlEngine {
             renderTxBodyParagraphs(
                 txBody = txBody,
                 bodyProps = bodyProps,
+                presDefaultStyles = ownerCtx.otherStyles,
                 txMasterBucket = txMasterBucket,
                 masterPhStyles = masterPh?.lstStyles ?: emptyMap(),
                 layoutPhStyles = layoutPh?.lstStyles ?: emptyMap(),
@@ -664,6 +689,7 @@ object PptxHeavyHtmlEngine {
     private fun renderTxBodyParagraphs(
         txBody: Element,
         bodyProps: BodyProps,
+        presDefaultStyles: Map<Int, LevelStyle>,
         txMasterBucket: Map<Int, LevelStyle>,
         masterPhStyles: Map<Int, LevelStyle>,
         layoutPhStyles: Map<Int, LevelStyle>,
@@ -683,6 +709,7 @@ object PptxHeavyHtmlEngine {
             val pPr = OoxmlHeavyHelpers.firstChild(p, "pPr")
             val lvl = (OoxmlHeavyHelpers.attr(pPr, "lvl").toIntOrNull() ?: 0).coerceIn(0, 8)
             val cascaded = mergeLevelStyles(
+                presDefaultStyles[lvl],
                 txMasterBucket[lvl],
                 masterPhStyles[lvl],
                 layoutPhStyles[lvl],
@@ -701,21 +728,7 @@ object PptxHeavyHtmlEngine {
             val spcAft = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "spcAft") }?.let { parseSpacingPt(it) } ?: cascaded.spcAftPt ?: 2.0
             val lnSpc = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "lnSpc") }?.let { parseLineHeight(it) } ?: cascaded.lineHeight ?: 1.18
 
-            // Bullets
-            val hasBuNone = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "buNone") } != null
-            val pBuChar = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "buChar") }?.let { OoxmlHeavyHelpers.attr(it, "char") }
-            val pBuAutoNum = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "buAutoNum") } != null
-            val bulletStr = when {
-                hasBuNone -> ""
-                !pBuChar.isNullOrEmpty() -> "$pBuChar "
-                pBuAutoNum -> "${autoNumIdx++}. "
-                cascaded.bulletNone == true -> ""
-                !cascaded.bulletChar.isNullOrEmpty() -> "${cascaded.bulletChar} "
-                cascaded.bulletAutoNum -> "${autoNumIdx++}. "
-                else -> ""
-            }
-
-            // Paragraph default run properties
+            // Paragraph default run properties (resolved before bullets for bullet color/size inheritance)
             val pDefRPr = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "defRPr") }
             val defSz = OoxmlHeavyHelpers.attr(pDefRPr, "sz").toDoubleOrNull()?.div(100.0)
                 ?: cascaded.defSzPt ?: defaultFontPt
@@ -725,60 +738,147 @@ object PptxHeavyHtmlEngine {
                 ?: cascaded.defColorCss ?: styleFontClr ?: (ctx.themeColors[ctx.clrMap["tx1"] ?: "dk1"] ?: "#1F2421")
             val defFont = parseFontName(pDefRPr) ?: cascaded.defFontFamily
 
-            val runsHtml = StringBuilder()
-            if (bulletStr.isNotEmpty()) {
-                val bSz = (defSz * bodyProps.fontScale).coerceIn(7.0, 96.0)
-                runsHtml.append("<span class=\"ppt-bu\" style=\"color:$defClr;font-size:${String.format(Locale.US, "%.2f", bSz)}px;\">${OoxmlHeavyHelpers.escapeHtml(bulletStr)}</span>")
+            // Bullets
+            val hasBuNone = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "buNone") } != null
+            val pBuChar = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "buChar") }?.let { OoxmlHeavyHelpers.attr(it, "char") }
+            val pBuAutoNumEl = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "buAutoNum") }
+            val buClrCss = pPr?.let { OoxmlHeavyHelpers.firstChild(it, "buClr") }
+                ?.let { OoxmlHeavyHelpers.resolveDrawingColorCss(OoxmlHeavyHelpers.findColorChild(it), ctx.themeColors, ctx.clrMap) }
+                ?: defClr
+            val bulletStr = when {
+                hasBuNone -> ""
+                !pBuChar.isNullOrEmpty() -> "$pBuChar "
+                pBuAutoNumEl != null -> {
+                    val startAt = OoxmlHeavyHelpers.attr(pBuAutoNumEl, "startAt").toIntOrNull()?.takeIf { it > 0 } ?: 1
+                    val numVal = if (autoNumIdx == 1 && startAt > 1) startAt else autoNumIdx
+                    autoNumIdx = numVal + 1
+                    formatPptAutoNum(numVal, OoxmlHeavyHelpers.attr(pBuAutoNumEl, "type"))
+                }
+                cascaded.bulletNone == true -> ""
+                !cascaded.bulletChar.isNullOrEmpty() -> "${cascaded.bulletChar} "
+                cascaded.bulletAutoNum -> "${autoNumIdx++}. "
+                else -> ""
             }
 
-            for (child in OoxmlHeavyHelpers.childElements(p)) {
-                when (OoxmlHeavyHelpers.localName(child)) {
-                    "r", "fld" -> {
-                        val tEl = OoxmlHeavyHelpers.firstChild(child, "t")
-                        val rawTxt = tEl?.textContent.orEmpty()
-                        if (rawTxt.isEmpty()) continue
-                        anyText = true
-                        val rPr = OoxmlHeavyHelpers.firstChild(child, "rPr")
-                        val sz = (OoxmlHeavyHelpers.attr(rPr, "sz").toDoubleOrNull()?.div(100.0) ?: defSz) * bodyProps.fontScale
-                        val isBold = parseBoolAttr(OoxmlHeavyHelpers.attr(rPr, "b")) ?: defBold
-                        val isItalic = parseBoolAttr(OoxmlHeavyHelpers.attr(rPr, "i")) ?: defItalic
-                        val uVal = OoxmlHeavyHelpers.attr(rPr, "u")
-                        val isUnderline = uVal.isNotEmpty() && !uVal.equals("none", true)
-                        val strikeVal = OoxmlHeavyHelpers.attr(rPr, "strike")
-                        val isStrike = strikeVal.isNotEmpty() && !strikeVal.equals("noStrike", true)
-                        val rClr = rPr?.let { OoxmlHeavyHelpers.resolveSolidFillCss(it, ctx.themeColors, ctx.clrMap) } ?: defClr
-                        val rFont = parseFontName(rPr) ?: defFont
+            val runsHtml = StringBuilder()
 
-                        val styleCss = buildString {
-                            append("font-size:${String.format(Locale.US, "%.2f", sz.coerceIn(6.5, 110.0))}px;")
-                            append("color:$rClr;")
-                            if (isBold) append("font-weight:700;")
-                            if (isItalic) append("font-style:italic;")
-                            if (isUnderline && isStrike) append("text-decoration:underline line-through;")
-                            else if (isUnderline) append("text-decoration:underline;")
-                            else if (isStrike) append("text-decoration:line-through;")
-                            if (!rFont.isNullOrBlank()) append("font-family:'${OoxmlHeavyHelpers.escapeCssString(rFont)}','Noto Sans',sans-serif;")
+            fun processParagraphChildren(container: Element) {
+                for (child in OoxmlHeavyHelpers.childElements(container)) {
+                    when (OoxmlHeavyHelpers.localName(child)) {
+                        "AlternateContent" -> {
+                            val branch = OoxmlHeavyHelpers.firstChild(child, "Choice")
+                                ?: OoxmlHeavyHelpers.firstChild(child, "Fallback")
+                            if (branch != null) processParagraphChildren(branch)
                         }
-                        runsHtml.append("<span style=\"$styleCss\">${OoxmlHeavyHelpers.escapeHtml(rawTxt)}</span>")
+                        "oMathPara", "oMath" -> {
+                            val mathText = OoxmlHeavyHelpers.findAllDescendants(child, "t")
+                                .joinToString("") { it.textContent.orEmpty() }
+                                .trim()
+                                .ifBlank { child.textContent?.replace(Regex("\\s+"), " ")?.trim().orEmpty() }
+                            if (mathText.isNotEmpty()) {
+                                anyText = true
+                                val mSz = (defSz * bodyProps.fontScale).coerceIn(6.5, 110.0)
+                                runsHtml.append(
+                                    "<span style=\"font-size:${String.format(Locale.US, "%.2f", mSz)}px;" +
+                                        "color:$defClr;font-family:Georgia,'Times New Roman',serif;font-style:italic;\">" +
+                                        "${OoxmlHeavyHelpers.escapeHtml(mathText)}</span>"
+                                )
+                            }
+                        }
+                        "r", "fld" -> {
+                            val rawTxt = OoxmlHeavyHelpers.findAllDescendants(child, "t")
+                                .joinToString("") { it.textContent.orEmpty() }
+                            if (rawTxt.isEmpty()) continue
+                            anyText = true
+                            val rPr = OoxmlHeavyHelpers.firstChild(child, "rPr")
+                            val sz = (OoxmlHeavyHelpers.attr(rPr, "sz").toDoubleOrNull()?.div(100.0) ?: defSz) * bodyProps.fontScale
+                            val isBold = parseBoolAttr(OoxmlHeavyHelpers.attr(rPr, "b")) ?: defBold
+                            val isItalic = parseBoolAttr(OoxmlHeavyHelpers.attr(rPr, "i")) ?: defItalic
+                            val uVal = OoxmlHeavyHelpers.attr(rPr, "u")
+                            val hasLink = rPr?.let { OoxmlHeavyHelpers.firstChild(it, "hlinkClick") } != null
+                            val isUnderline = (uVal.isNotEmpty() && !uVal.equals("none", true)) || hasLink
+                            val strikeVal = OoxmlHeavyHelpers.attr(rPr, "strike")
+                            val isStrike = strikeVal.isNotEmpty() && !strikeVal.equals("noStrike", true)
+                            val capVal = OoxmlHeavyHelpers.attr(rPr, "cap").lowercase()
+                            val baseline = OoxmlHeavyHelpers.attr(rPr, "baseline").toIntOrNull() ?: 0
+                            val rClr = rPr?.let { OoxmlHeavyHelpers.resolveSolidFillCss(it, ctx.themeColors, ctx.clrMap) }
+                                ?: if (hasLink) (ctx.themeColors[ctx.clrMap["hlink"] ?: "hlink"] ?: "#1565C0") else defClr
+                            val hiClr = rPr?.let { OoxmlHeavyHelpers.firstChild(it, "highlight") }
+                                ?.let { OoxmlHeavyHelpers.resolveDrawingColorCss(OoxmlHeavyHelpers.findColorChild(it), ctx.themeColors, ctx.clrMap) }
+                            val rFont = parseFontName(rPr) ?: defFont
+
+                            val styleCss = buildString {
+                                append("font-size:${String.format(Locale.US, "%.2f", sz.coerceIn(6.5, 110.0))}px;")
+                                append("color:$rClr;")
+                                if (isBold) append("font-weight:700;")
+                                if (isItalic) append("font-style:italic;")
+                                if (isUnderline && isStrike) append("text-decoration:underline line-through;")
+                                else if (isUnderline) append("text-decoration:underline;")
+                                else if (isStrike) append("text-decoration:line-through;")
+                                if (capVal == "all") append("text-transform:uppercase;")
+                                else if (capVal == "small") append("font-variant:small-caps;")
+                                if (!hiClr.isNullOrBlank()) append("background:$hiClr;padding:0 2px;border-radius:2px;")
+                                if (!rFont.isNullOrBlank()) append("font-family:'${OoxmlHeavyHelpers.escapeCssString(rFont)}','Noto Sans',sans-serif;")
+                            }
+                            val esc = OoxmlHeavyHelpers.escapeHtml(rawTxt)
+                            val bodyRun = when {
+                                baseline > 0 -> "<sup>$esc</sup>"
+                                baseline < 0 -> "<sub>$esc</sub>"
+                                else -> esc
+                            }
+                            runsHtml.append("<span style=\"$styleCss\">$bodyRun</span>")
+                        }
+                        "br" -> runsHtml.append("<br/>")
                     }
-                    "br" -> runsHtml.append("<br/>")
                 }
             }
 
+            processParagraphChildren(p)
+
+            val pCss = "text-align:$alignCss;" +
+                "margin-left:${String.format(Locale.US, "%.1f", max(0.0, marLPt))}px;" +
+                "text-indent:${String.format(Locale.US, "%.1f", indentPt)}px;" +
+                "margin-top:${String.format(Locale.US, "%.1f", spcBef)}px;" +
+                "margin-bottom:${String.format(Locale.US, "%.1f", spcAft)}px;" +
+                "line-height:${String.format(Locale.US, "%.2f", lnSpc)};"
+
             if (runsHtml.isNotEmpty()) {
-                sb.append(
-                    "<div class=\"ppt-p\" style=\"text-align:$alignCss;" +
-                        "margin-left:${String.format(Locale.US, "%.1f", max(0.0, marLPt))}px;" +
-                        "text-indent:${String.format(Locale.US, "%.1f", indentPt)}px;" +
-                        "margin-top:${String.format(Locale.US, "%.1f", spcBef)}px;" +
-                        "margin-bottom:${String.format(Locale.US, "%.1f", spcAft)}px;" +
-                        "line-height:${String.format(Locale.US, "%.2f", lnSpc)};\">"
-                )
-                sb.append(runsHtml)
-                sb.append("</div>")
+                val bulletSpan = if (bulletStr.isNotEmpty()) {
+                    val bSz = (defSz * bodyProps.fontScale).coerceIn(7.0, 96.0)
+                    "<span class=\"ppt-bu\" style=\"color:$buClrCss;font-size:${String.format(Locale.US, "%.2f", bSz)}px;\">${OoxmlHeavyHelpers.escapeHtml(bulletStr)}</span>"
+                } else ""
+                sb.append("<div class=\"ppt-p\" style=\"$pCss\">$bulletSpan$runsHtml</div>")
+            } else {
+                // Keep empty <a:p> as vertical spacing spacer between lines
+                val blankSz = (defSz * bodyProps.fontScale).coerceIn(6.5, 48.0)
+                sb.append("<div class=\"ppt-p\" style=\"$pCss font-size:${String.format(Locale.US, "%.1f", blankSz)}px;\">&nbsp;</div>")
             }
         }
         return if (anyText) sb.toString() else ""
+    }
+
+    private fun formatPptAutoNum(n: Int, type: String): String = when (type.lowercase()) {
+        "alphalcperiod" -> "${('a'.code + ((n - 1) % 26)).toChar()}. "
+        "alphalcparenr" -> "${('a'.code + ((n - 1) % 26)).toChar()}) "
+        "alphaucperiod" -> "${('A'.code + ((n - 1) % 26)).toChar()}. "
+        "romanlcperiod" -> "${intToRomanPpt(n).lowercase()}. "
+        "romanucperiod" -> "${intToRomanPpt(n)}. "
+        "arabicparenr" -> "$n) "
+        else -> "$n. "
+    }
+
+    private fun intToRomanPpt(num: Int): String {
+        val values = intArrayOf(1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1)
+        val symbols = arrayOf("M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I")
+        var rem = num.coerceIn(1, 3999)
+        val out = StringBuilder()
+        for (i in values.indices) {
+            while (rem >= values[i]) {
+                out.append(symbols[i])
+                rem -= values[i]
+            }
+        }
+        return out.toString()
     }
 
     private fun renderConnectorHtml(
@@ -828,14 +928,28 @@ object PptxHeavyHtmlEngine {
         entries: Map<String, ByteArray>,
         mediaOutputDir: File,
         ctx: PartContext,
+        layoutCtx: PartContext?,
+        masterCtx: PartContext?,
         slideTag: String,
         sb: StringBuilder
     ) {
-        val spPr = OoxmlHeavyHelpers.firstChild(pic, "spPr") ?: return
-        val xfrm = applyGroupMap(parseXfrm(OoxmlHeavyHelpers.firstChild(spPr, "xfrm")), groupStack)
+        val spPr = OoxmlHeavyHelpers.firstChild(pic, "spPr")
+        val phEl = findPhTag(pic)
+        val rawPhType = OoxmlHeavyHelpers.attr(phEl, "type").lowercase()
+        val phIdx = OoxmlHeavyHelpers.attr(phEl, "idx")
+        val phType = normalizePhType(rawPhType, hasIdx = phIdx.isNotEmpty())
+        val layoutPh = if (phEl != null) lookupPlaceholder(layoutCtx, phType, phIdx) else null
+        val masterPh = if (phEl != null) lookupPlaceholder(masterCtx, phType, phIdx) else null
+
+        val rawXfrm = parseXfrm(spPr?.let { OoxmlHeavyHelpers.firstChild(it, "xfrm") }).takeIf { it.valid }
+            ?: layoutPh?.xfrm?.takeIf { it.valid }
+            ?: masterPh?.xfrm?.takeIf { it.valid }
+            ?: return
+        val xfrm = applyGroupMap(rawXfrm, groupStack)
         if (!xfrm.valid || xfrm.wPt < 1.0 || xfrm.hPt < 1.0) return
 
-        val blip = OoxmlHeavyHelpers.firstChild(pic, "blipFill")?.let { OoxmlHeavyHelpers.firstChild(it, "blip") } ?: return
+        val blipFill = OoxmlHeavyHelpers.firstChild(pic, "blipFill") ?: return
+        val blip = OoxmlHeavyHelpers.firstChild(blipFill, "blip") ?: return
         val rId = OoxmlHeavyHelpers.attr(blip, "embed").ifBlank { OoxmlHeavyHelpers.attr(blip, "link") }
         val target = ctx.relById[rId]?.target ?: return
         val uri = OoxmlHeavyHelpers.extractImageToMediaDir(
@@ -843,9 +957,23 @@ object PptxHeavyHtmlEngine {
         )
         if (uri.isEmpty()) return
 
+        val prstGeom = OoxmlHeavyHelpers.attr(spPr?.let { OoxmlHeavyHelpers.firstChild(it, "prstGeom") }, "prst").lowercase()
+        val radiusCss = when (prstGeom) {
+            "ellipse", "oval" -> "border-radius:50%;overflow:hidden;"
+            "roundrect", "round1rect" -> "border-radius:10px;overflow:hidden;"
+            else -> ""
+        }
+        val lnEl = spPr?.let { OoxmlHeavyHelpers.firstChild(it, "ln") }
+        val (strokeW, strokeClr) = resolveBorder(lnEl, ctx, null)
+        val borderCss = if (strokeW > 0 && strokeClr != null) {
+            "border:${String.format(Locale.US, "%.2f", strokeW)}px solid $strokeClr;box-sizing:border-box;"
+        } else ""
+        val srcRect = OoxmlHeavyHelpers.firstChild(blipFill, "srcRect")
+        val fitMode = if (srcRect != null) "cover" else "fill"
+
         val boxCss = buildBoxPositionCss(xfrm)
-        sb.append("<div class=\"ppt-sp\" style=\"$boxCss\">")
-        sb.append("<img src=\"${OoxmlHeavyHelpers.escapeHtml(uri)}\" style=\"width:100%;height:100%;object-fit:fill;display:block;\" alt=\"Slide image\"/>")
+        sb.append("<div class=\"ppt-sp\" style=\"$boxCss$radiusCss$borderCss\">")
+        sb.append("<img src=\"${OoxmlHeavyHelpers.escapeHtml(uri)}\" style=\"width:100%;height:100%;object-fit:$fitMode;display:block;\" alt=\"Slide image\"/>")
         sb.append("</div>")
     }
 
@@ -884,8 +1012,6 @@ object PptxHeavyHtmlEngine {
             val dmId = OoxmlHeavyHelpers.attr(dgmRelIds, "dm")
             val dataTarget = ctx.relById[dmId]?.target
             val dataPath = dataTarget?.let { OfficeDocumentEngine.findEntryKey(entries, OfficeDocumentEngine.resolveZipTarget(ctx.baseDir, it)) }
-            val drId = OoxmlHeavyHelpers.attr(dgmRelIds, "lo")
-            // Check matching drawing*.xml in ppt/diagrams/
             val numSuffix = dataPath?.let { Regex("\\d+").find(it)?.value }
             val drawingKey = numSuffix?.let { OfficeDocumentEngine.findEntryKey(entries, "ppt/diagrams/drawing$it.xml") }
             val drawingDoc = drawingKey?.let { OoxmlHeavyHelpers.parseDomEntry(entries, it) }
@@ -923,9 +1049,13 @@ object PptxHeavyHtmlEngine {
         val totalGridW = gridCols.sum().takeIf { it > 0 } ?: xfrm.wPt
 
         val tblPr = OoxmlHeavyHelpers.firstChild(tbl, "tblPr")
-        val firstRow = OoxmlHeavyHelpers.attr(tblPr, "firstRow") == "1"
-        val bandRow = OoxmlHeavyHelpers.attr(tblPr, "bandRow") == "1"
-        val accentHex = ctx.themeColors[ctx.clrMap["accent1"] ?: "accent1"] ?: "#2B5B84"
+        val firstRow = OoxmlHeavyHelpers.attr(tblPr, "firstRow") in setOf("1", "true")
+        val lastRow = OoxmlHeavyHelpers.attr(tblPr, "lastRow") in setOf("1", "true")
+        val firstCol = OoxmlHeavyHelpers.attr(tblPr, "firstCol") in setOf("1", "true")
+        val bandRow = OoxmlHeavyHelpers.attr(tblPr, "bandRow") in setOf("1", "true")
+        val tblStyleId = tblPr?.let { OoxmlHeavyHelpers.firstChild(it, "tableStyleId") }?.textContent?.trim().orEmpty()
+        val tblStyle = ctx.tableStyles[tblStyleId]
+        val accentHex = tblStyle?.firstRowBg ?: ctx.themeColors[ctx.clrMap["accent1"] ?: "accent1"] ?: "#2B5B84"
 
         val rows = OoxmlHeavyHelpers.childrenNamed(tbl, "tr")
         sb.append("<div class=\"ppt-sp\" style=\"${buildBoxPositionCss(xfrm)}overflow:hidden;\">")
@@ -939,35 +1069,59 @@ object PptxHeavyHtmlEngine {
             sb.append("</colgroup>")
         }
 
+        val lastRowIdx = rows.lastIndex
         rows.forEachIndexed { rIdx, tr ->
             val hPt = OoxmlHeavyHelpers.attr(tr, "h").toDoubleOrNull()?.div(EMU_PER_PT)
             val trStyle = if (hPt != null && hPt > 0) " style=\"height:${String.format(Locale.US, "%.1f", hPt)}px;\"" else ""
             sb.append("<tr$trStyle>")
             val cells = OoxmlHeavyHelpers.childrenNamed(tr, "tc")
-            cells.forEach { tc ->
-                if (OoxmlHeavyHelpers.attr(tc, "hMerge") == "1" || OoxmlHeavyHelpers.attr(tc, "vMerge") == "1") {
-                    return@forEach // continuation of merged cell
+            cells.forEachIndexed { cIdx, tc ->
+                val hMerge = OoxmlHeavyHelpers.attr(tc, "hMerge")
+                val vMerge = OoxmlHeavyHelpers.attr(tc, "vMerge")
+                if (hMerge == "1" || hMerge.equals("true", true) || vMerge == "1" || vMerge.equals("true", true)) {
+                    return@forEachIndexed // continuation of merged cell
                 }
                 val colSpan = OoxmlHeavyHelpers.attr(tc, "gridSpan").toIntOrNull()?.takeIf { it > 1 }
                 val rowSpan = OoxmlHeavyHelpers.attr(tc, "rowSpan").toIntOrNull()?.takeIf { it > 1 }
                 val tcPr = OoxmlHeavyHelpers.firstChild(tc, "tcPr")
-                val fill = resolveShapeFillCss(tcPr, ctx, emptyMap(), File("."), "")
-                    ?: when {
-                        firstRow && rIdx == 0 -> "background:$accentHex;"
-                        bandRow && rIdx % 2 == 1 -> "background:rgba(0,0,0,0.04);"
-                        else -> "background:rgba(255,255,255,0.65);"
-                    }
+                val explicitNoFill = hasExplicitNoFill(tcPr)
+                val explicitFill = resolveShapeFillCss(tcPr, ctx, emptyMap(), File("."), "")
+                val fill = when {
+                    explicitFill != null -> explicitFill
+                    explicitNoFill -> "background:transparent;"
+                    firstRow && rIdx == 0 -> "background:$accentHex;"
+                    lastRow && rIdx == lastRowIdx && tblStyle?.lastRowBg != null -> "background:${tblStyle.lastRowBg};"
+                    firstCol && cIdx == 0 && tblStyle?.firstColBg != null -> "background:${tblStyle.firstColBg};"
+                    bandRow && rIdx % 2 == 1 -> "background:${tblStyle?.band1Bg ?: "rgba(0,0,0,0.045)"};"
+                    bandRow && rIdx % 2 == 0 -> "background:${tblStyle?.band2Bg ?: tblStyle?.wholeBg ?: "rgba(255,255,255,0.65)"};"
+                    tblStyle?.wholeBg != null -> "background:${tblStyle.wholeBg};"
+                    else -> "background:rgba(255,255,255,0.65);"
+                }
                 val anchor = when (OoxmlHeavyHelpers.attr(tcPr, "anchor")) {
                     "ctr" -> "middle"
                     "b" -> "bottom"
                     else -> "top"
                 }
-                val textFallbackClr = if (firstRow && rIdx == 0 && resolveShapeFillCss(tcPr, ctx, emptyMap(), File("."), "") == null) "#FFFFFF" else null
+                val textFallbackClr = when {
+                    explicitFill != null || explicitNoFill -> null
+                    firstRow && rIdx == 0 -> tblStyle?.firstRowFg ?: "#FFFFFF"
+                    lastRow && rIdx == lastRowIdx -> tblStyle?.lastRowFg
+                    firstCol && cIdx == 0 -> tblStyle?.firstColFg
+                    else -> tblStyle?.wholeFg
+                }
+
+                val bdrCss = resolveTableCellBordersCss(tcPr, ctx, tblStyle?.borderCss ?: "0.75px solid rgba(0,0,0,0.22)")
+                val padT = OoxmlHeavyHelpers.attr(tcPr, "marT").toDoubleOrNull()?.div(EMU_PER_PT)?.coerceIn(0.0, 24.0) ?: 3.0
+                val padR = OoxmlHeavyHelpers.attr(tcPr, "marR").toDoubleOrNull()?.div(EMU_PER_PT)?.coerceIn(0.0, 24.0) ?: 5.0
+                val padB = OoxmlHeavyHelpers.attr(tcPr, "marB").toDoubleOrNull()?.div(EMU_PER_PT)?.coerceIn(0.0, 24.0) ?: 3.0
+                val padL = OoxmlHeavyHelpers.attr(tcPr, "marL").toDoubleOrNull()?.div(EMU_PER_PT)?.coerceIn(0.0, 24.0) ?: 5.0
+
                 val txBody = OoxmlHeavyHelpers.firstChild(tc, "txBody")
                 val cellHtml = if (txBody != null) {
                     renderTxBodyParagraphs(
                         txBody = txBody,
-                        bodyProps = BodyProps(lInsPt = 4.0, rInsPt = 4.0, tInsPt = 3.0, bInsPt = 3.0),
+                        bodyProps = BodyProps(lInsPt = padL, rInsPt = padR, tInsPt = padT, bInsPt = padB),
+                        presDefaultStyles = ctx.otherStyles,
                         txMasterBucket = emptyMap(),
                         masterPhStyles = emptyMap(),
                         layoutPhStyles = emptyMap(),
@@ -982,39 +1136,119 @@ object PptxHeavyHtmlEngine {
                     if (colSpan != null) append(" colspan=\"$colSpan\"")
                     if (rowSpan != null) append(" rowspan=\"$rowSpan\"")
                 }
-                sb.append("<td$spanAttrs style=\"${fill}border:0.75px solid rgba(0,0,0,0.22);padding:3px 5px;vertical-align:$anchor;\">$cellHtml</td>")
+                sb.append(
+                    "<td$spanAttrs style=\"${fill}${bdrCss}padding:${String.format(Locale.US, "%.1fpx %.1fpx %.1fpx %.1fpx", padT, padR, padB, padL)};vertical-align:$anchor;\">$cellHtml</td>"
+                )
             }
             sb.append("</tr>")
         }
         sb.append("</table></div>")
     }
 
+    private fun resolveTableCellBordersCss(tcPr: Element?, ctx: PartContext, fallback: String): String {
+        if (tcPr == null) return "border:$fallback;"
+        val map = listOf(
+            "lnT" to "border-top",
+            "lnR" to "border-right",
+            "lnB" to "border-bottom",
+            "lnL" to "border-left"
+        )
+        val hasAny = map.any { OoxmlHeavyHelpers.firstChild(tcPr, it.first) != null }
+        if (!hasAny) return "border:$fallback;"
+        return buildString {
+            for ((tag, prop) in map) {
+                val lnEl = OoxmlHeavyHelpers.firstChild(tcPr, tag)
+                if (lnEl == null) {
+                    append("$prop:$fallback;")
+                } else if (OoxmlHeavyHelpers.firstChild(lnEl, "noFill") != null) {
+                    append("$prop:none;")
+                } else {
+                    val (wPt, clr) = resolveBorder(lnEl, ctx, "rgba(0,0,0,0.22)")
+                    if (wPt <= 0.0 || clr == null) append("$prop:none;")
+                    else append("$prop:${String.format(Locale.US, "%.2f", wPt)}px solid $clr;")
+                }
+            }
+        }
+    }
+
+    private fun parseTableStyles(
+        doc: Document?,
+        themeColors: Map<String, String>
+    ): Map<String, TableStyleDef> {
+        val root = doc?.documentElement ?: return emptyMap()
+        val clrMap = defaultClrMap()
+        val out = HashMap<String, TableStyleDef>()
+        for (stEl in OoxmlHeavyHelpers.childrenNamed(root, "tblStyle")) {
+            val id = OoxmlHeavyHelpers.attr(stEl, "styleId").trim()
+            if (id.isEmpty()) continue
+            fun parsePart(partName: String): Pair<String?, String?> {
+                val part = OoxmlHeavyHelpers.firstChild(stEl, partName) ?: return null to null
+                val tcStyle = OoxmlHeavyHelpers.firstChild(part, "tcStyle")
+                val fillEl = tcStyle?.let { OoxmlHeavyHelpers.firstChild(it, "fill") }
+                val bg = fillEl?.let { OoxmlHeavyHelpers.resolveSolidFillCss(it, themeColors, clrMap) }
+                    ?: tcStyle?.let { OoxmlHeavyHelpers.firstChild(it, "fillRef") }?.let { ref ->
+                        OoxmlHeavyHelpers.resolveDrawingColorCss(OoxmlHeavyHelpers.findColorChild(ref), themeColors, clrMap)
+                    }
+                val tcTx = OoxmlHeavyHelpers.firstChild(part, "tcTxStyle")
+                val fg = tcTx?.let { OoxmlHeavyHelpers.resolveDrawingColorCss(OoxmlHeavyHelpers.findColorChild(it), themeColors, clrMap) }
+                    ?: tcTx?.let { OoxmlHeavyHelpers.firstChild(it, "fontRef") }?.let { ref ->
+                        OoxmlHeavyHelpers.resolveDrawingColorCss(OoxmlHeavyHelpers.findColorChild(ref), themeColors, clrMap)
+                    }
+                return bg to fg
+            }
+            val (wholeBg, wholeFg) = parsePart("wholeTbl")
+            val (firstRowBg, firstRowFg) = parsePart("firstRow")
+            val (lastRowBg, lastRowFg) = parsePart("lastRow")
+            val (band1Bg, _) = parsePart("band1H")
+            val (band2Bg, _) = parsePart("band2H")
+            val (firstColBg, firstColFg) = parsePart("firstCol")
+            out[id] = TableStyleDef(
+                wholeBg = wholeBg,
+                wholeFg = wholeFg,
+                firstRowBg = firstRowBg,
+                firstRowFg = firstRowFg,
+                lastRowBg = lastRowBg,
+                lastRowFg = lastRowFg,
+                band1Bg = band1Bg,
+                band2Bg = band2Bg,
+                firstColBg = firstColBg,
+                firstColFg = firstColFg
+            )
+        }
+        return out
+    }
+
     private fun renderChartSvgBox(chartDoc: Document, xfrm: Xfrm, ctx: PartContext, sb: StringBuilder) {
         val root = chartDoc.documentElement ?: return
         val titleText = OoxmlHeavyHelpers.findDescendant(root, "title")?.textContent?.trim().orEmpty()
-        val seriesNodes = mutableListOf<Element>()
-        fun findSer(el: Element) {
-            if (OoxmlHeavyHelpers.localName(el) == "ser") {
-                seriesNodes.add(el)
-                return
-            }
-            for (c in OoxmlHeavyHelpers.childElements(el)) findSer(c)
-        }
-        findSer(root)
+        val seriesNodes = OoxmlHeavyHelpers.findAllDescendants(root, "ser")
+
+        val isPie = OoxmlHeavyHelpers.findDescendant(root, "pieChart") != null ||
+            OoxmlHeavyHelpers.findDescendant(root, "pie3DChart") != null ||
+            OoxmlHeavyHelpers.findDescendant(root, "doughnutChart") != null
+        val isDoughnut = OoxmlHeavyHelpers.findDescendant(root, "doughnutChart") != null
+        val isLine = OoxmlHeavyHelpers.findDescendant(root, "lineChart") != null ||
+            OoxmlHeavyHelpers.findDescendant(root, "areaChart") != null
+        val isArea = OoxmlHeavyHelpers.findDescendant(root, "areaChart") != null
 
         val parsedSeries = seriesNodes.map { ser ->
             val cats = mutableListOf<String>()
             val vals = mutableListOf<Double>()
             OoxmlHeavyHelpers.firstChild(ser, "cat")?.let { cat ->
-                OoxmlHeavyHelpers.findDescendant(cat, "strCache")?.let { cache ->
-                    OoxmlHeavyHelpers.childrenNamed(cache, "pt").forEach { pt ->
+                val cache = OoxmlHeavyHelpers.findDescendant(cat, "strCache")
+                    ?: OoxmlHeavyHelpers.findDescendant(cat, "numCache")
+                    ?: OoxmlHeavyHelpers.findDescendant(cat, "strLit")
+                cache?.let { c ->
+                    OoxmlHeavyHelpers.childrenNamed(c, "pt").forEach { pt ->
                         cats.add(OoxmlHeavyHelpers.firstChild(pt, "v")?.textContent.orEmpty())
                     }
                 }
             }
             OoxmlHeavyHelpers.firstChild(ser, "val")?.let { vNode ->
-                OoxmlHeavyHelpers.findDescendant(vNode, "numCache")?.let { cache ->
-                    OoxmlHeavyHelpers.childrenNamed(cache, "pt").forEach { pt ->
+                val cache = OoxmlHeavyHelpers.findDescendant(vNode, "numCache")
+                    ?: OoxmlHeavyHelpers.findDescendant(vNode, "numLit")
+                cache?.let { c ->
+                    OoxmlHeavyHelpers.childrenNamed(c, "pt").forEach { pt ->
                         vals.add(OoxmlHeavyHelpers.firstChild(pt, "v")?.textContent?.toDoubleOrNull() ?: 0.0)
                     }
                 }
@@ -1028,40 +1262,103 @@ object PptxHeavyHtmlEngine {
             ctx.themeColors["accent1"] ?: "#2B5B84",
             ctx.themeColors["accent2"] ?: "#B85D3B",
             ctx.themeColors["accent3"] ?: "#2E6B4F",
-            ctx.themeColors["accent4"] ?: "#D99B26"
+            ctx.themeColors["accent4"] ?: "#D99B26",
+            ctx.themeColors["accent5"] ?: "#5B6C8F",
+            ctx.themeColors["accent6"] ?: "#7A4988"
         )
-        sb.append("<div class=\"ppt-sp\" style=\"${buildBoxPositionCss(xfrm)}background:rgba(255,255,255,0.92);border:1px solid rgba(0,0,0,0.12);border-radius:6px;padding:8px;box-sizing:border-box;display:flex;flex-direction:column;\">")
+        sb.append("<div class=\"ppt-sp\" style=\"${buildBoxPositionCss(xfrm)}background:rgba(255,255,255,0.94);border:1px solid rgba(0,0,0,0.12);border-radius:6px;padding:8px;box-sizing:border-box;display:flex;flex-direction:column;\">")
         if (titleText.isNotBlank()) {
             sb.append("<div style=\"font-size:13px;font-weight:700;text-align:center;color:#222;margin-bottom:4px;\">${OoxmlHeavyHelpers.escapeHtml(titleText)}</div>")
         }
         if (parsedSeries.isNotEmpty()) {
             val cats = parsedSeries.first().first
-            val maxVal = parsedSeries.flatMap { it.second }.maxOrNull()?.takeIf { it > 0.0 } ?: 1.0
-            val nGroups = parsedSeries.maxOf { it.second.size }.coerceAtLeast(1)
-            val svgW = 400.0
-            val svgH = 220.0
-            val padL = 32.0; val padB = 26.0; val padT = 12.0; val padR = 12.0
-            val plotW = svgW - padL - padR
-            val plotH = svgH - padT - padB
-
-            sb.append("<svg viewBox=\"0 0 $svgW $svgH\" style=\"width:100%;flex:1;min-height:0;\">")
-            sb.append("<line x1=\"$padL\" y1=\"${padT + plotH}\" x2=\"${padL + plotW}\" y2=\"${padT + plotH}\" stroke=\"#888\" stroke-width=\"1\"/>")
-            val groupW = plotW / nGroups
-            val barW = (groupW * 0.72) / parsedSeries.size.coerceAtLeast(1)
-            for (g in 0 until nGroups) {
-                parsedSeries.forEachIndexed { sIdx, pair ->
-                    val v = pair.second.getOrElse(g) { 0.0 }
-                    val bh = (v / maxVal).coerceIn(0.0, 1.0) * plotH
-                    val bx = padL + g * groupW + groupW * 0.14 + sIdx * barW
-                    val by = padT + plotH - bh
-                    val clr = palette[sIdx % palette.size]
-                    sb.append("<rect x=\"$bx\" y=\"$by\" width=\"${max(2.0, barW - 2.0)}\" height=\"$bh\" fill=\"$clr\" rx=\"2\"/>")
+            if (isPie) {
+                val vals = parsedSeries.first().second
+                val sum = vals.sumOf { max(0.0, it) }.takeIf { it > 0.0 } ?: 1.0
+                val svgW = 400.0; val svgH = 220.0
+                val cx = 120.0; val cy = 110.0; val rad = 84.0
+                sb.append("<svg viewBox=\"0 0 $svgW $svgH\" style=\"width:100%;flex:1;min-height:0;\">")
+                var angle = -PI / 2.0
+                vals.forEachIndexed { idx, v ->
+                    val frac = max(0.0, v) / sum
+                    if (frac > 0.001) {
+                        val sweep = frac * 2.0 * PI
+                        val endAng = angle + sweep
+                        val x1 = cx + rad * cos(angle); val y1 = cy + rad * sin(angle)
+                        val x2 = cx + rad * cos(endAng); val y2 = cy + rad * sin(endAng)
+                        val largeArc = if (sweep > PI) 1 else 0
+                        val clr = palette[idx % palette.size]
+                        if (frac >= 0.999) {
+                            sb.append("<circle cx=\"$cx\" cy=\"$cy\" r=\"$rad\" fill=\"$clr\"/>")
+                        } else {
+                            sb.append("<path d=\"M $cx,$cy L $x1,$y1 A $rad,$rad 0 $largeArc,1 $x2,$y2 Z\" fill=\"$clr\" stroke=\"#FFF\" stroke-width=\"1.2\"/>")
+                        }
+                        val lbl = cats.getOrElse(idx) { "Item ${idx + 1}" }.take(16)
+                        val ly = 26.0 + idx * 22.0
+                        if (ly < svgH - 12.0) {
+                            sb.append("<rect x=\"226\" y=\"${ly - 9}\" width=\"11\" height=\"11\" rx=\"2\" fill=\"$clr\"/>")
+                            sb.append("<text x=\"243\" y=\"$ly\" font-size=\"11\" fill=\"#333\">${OoxmlHeavyHelpers.escapeHtml(lbl)} (${(frac * 100).roundToInt()}%)</text>")
+                        }
+                        angle = endAng
+                    }
                 }
-                val lbl = cats.getOrElse(g) { "${g + 1}" }.take(10)
-                val lx = padL + g * groupW + groupW / 2.0
-                sb.append("<text x=\"$lx\" y=\"${svgH - 6}\" font-size=\"10\" fill=\"#444\" text-anchor=\"middle\">${OoxmlHeavyHelpers.escapeHtml(lbl)}</text>")
+                if (isDoughnut) {
+                    sb.append("<circle cx=\"$cx\" cy=\"$cy\" r=\"${rad * 0.48}\" fill=\"#FFF\"/>")
+                }
+                sb.append("</svg>")
+            } else {
+                val maxVal = parsedSeries.flatMap { it.second }.maxOrNull()?.takeIf { it > 0.0 } ?: 1.0
+                val nGroups = parsedSeries.maxOf { it.second.size }.coerceAtLeast(1)
+                val svgW = 400.0; val svgH = 220.0
+                val padL = 32.0; val padB = 26.0; val padT = 12.0; val padR = 12.0
+                val plotW = svgW - padL - padR
+                val plotH = svgH - padT - padB
+                sb.append("<svg viewBox=\"0 0 $svgW $svgH\" style=\"width:100%;flex:1;min-height:0;\">")
+                sb.append("<line x1=\"$padL\" y1=\"${padT + plotH}\" x2=\"${padL + plotW}\" y2=\"${padT + plotH}\" stroke=\"#888\" stroke-width=\"1\"/>")
+                if (isLine) {
+                    val stepX = if (nGroups > 1) plotW / (nGroups - 1) else plotW / 2.0
+                    parsedSeries.forEachIndexed { sIdx, pair ->
+                        val clr = palette[sIdx % palette.size]
+                        val pts = pair.second.mapIndexed { idx, v ->
+                            val x = if (nGroups > 1) padL + idx * stepX else padL + plotW / 2.0
+                            val y = padT + plotH - (v / maxVal).coerceIn(0.0, 1.0) * plotH
+                            x to y
+                        }
+                        if (isArea && pts.size >= 2) {
+                            val polyPts = pts.joinToString(" ") { "${it.first},${it.second}" } +
+                                " ${pts.last().first},${padT + plotH} ${pts.first().first},${padT + plotH}"
+                            sb.append("<polygon points=\"$polyPts\" fill=\"$clr\" fill-opacity=\"0.24\"/>")
+                        }
+                        val linePts = pts.joinToString(" ") { "${it.first},${it.second}" }
+                        sb.append("<polyline points=\"$linePts\" fill=\"none\" stroke=\"$clr\" stroke-width=\"2.5\"/>")
+                        pts.forEach { (px, py) ->
+                            sb.append("<circle cx=\"$px\" cy=\"$py\" r=\"3.5\" fill=\"$clr\" stroke=\"#FFF\" stroke-width=\"1\"/>")
+                        }
+                    }
+                    for (g in 0 until nGroups) {
+                        val lbl = cats.getOrElse(g) { "${g + 1}" }.take(10)
+                        val lx = if (nGroups > 1) padL + g * stepX else padL + plotW / 2.0
+                        sb.append("<text x=\"$lx\" y=\"${svgH - 6}\" font-size=\"10\" fill=\"#444\" text-anchor=\"middle\">${OoxmlHeavyHelpers.escapeHtml(lbl)}</text>")
+                    }
+                } else {
+                    val groupW = plotW / nGroups
+                    val barW = (groupW * 0.72) / parsedSeries.size.coerceAtLeast(1)
+                    for (g in 0 until nGroups) {
+                        parsedSeries.forEachIndexed { sIdx, pair ->
+                            val v = pair.second.getOrElse(g) { 0.0 }
+                            val bh = (v / maxVal).coerceIn(0.0, 1.0) * plotH
+                            val bx = padL + g * groupW + groupW * 0.14 + sIdx * barW
+                            val by = padT + plotH - bh
+                            val clr = palette[sIdx % palette.size]
+                            sb.append("<rect x=\"$bx\" y=\"$by\" width=\"${max(2.0, barW - 2.0)}\" height=\"$bh\" fill=\"$clr\" rx=\"2\"/>")
+                        }
+                        val lbl = cats.getOrElse(g) { "${g + 1}" }.take(10)
+                        val lx = padL + g * groupW + groupW / 2.0
+                        sb.append("<text x=\"$lx\" y=\"${svgH - 6}\" font-size=\"10\" fill=\"#444\" text-anchor=\"middle\">${OoxmlHeavyHelpers.escapeHtml(lbl)}</text>")
+                    }
+                }
+                sb.append("</svg>")
             }
-            sb.append("</svg>")
         } else {
             sb.append("<div style=\"flex:1;display:flex;align-items:center;justify-content:center;font-size:12px;color:#555;\">Діаграма (${w.roundToInt()}×${h.roundToInt()})</div>")
         }
@@ -1076,10 +1373,26 @@ object PptxHeavyHtmlEngine {
         strokeW: Double,
         strokeClr: String?
     ): String {
+        val rawBg = fillCss?.removePrefix("background:")?.removeSuffix(";")?.trim().orEmpty()
+        val gradId = "grad_${shapeSeqCounter++}"
+        val defs = StringBuilder()
         val fillColor = when {
             fillCss == null -> "none"
-            fillCss.startsWith("background:") -> fillCss.removePrefix("background:").removeSuffix(";").trim()
-                .let { if (it.startsWith("#") || it.startsWith("rgb")) it else "#4A7C59" }
+            rawBg.startsWith("#") || rawBg.startsWith("rgb") -> rawBg
+            rawBg.startsWith("linear-gradient(") -> {
+                val colorMatches = Regex("(#[0-9A-Fa-f]{6}|rgba?\\([^)]+\\))").findAll(rawBg).map { it.value }.toList()
+                if (colorMatches.size >= 2) {
+                    defs.append("<defs><linearGradient id=\"$gradId\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\">")
+                    colorMatches.forEachIndexed { idx, col ->
+                        val offPct = (idx * 100) / (colorMatches.size - 1)
+                        defs.append("<stop offset=\"$offPct%\" stop-color=\"$col\"/>")
+                    }
+                    defs.append("</linearGradient></defs>")
+                    "url(#$gradId)"
+                } else {
+                    colorMatches.firstOrNull() ?: "none"
+                }
+            }
             else -> "none"
         }
         val strokeAttr = if (strokeW > 0 && strokeClr != null) "stroke=\"$strokeClr\" stroke-width=\"$strokeW\"" else "stroke=\"none\""
@@ -1087,9 +1400,24 @@ object PptxHeavyHtmlEngine {
             "triangle", "isoscelestriangle" -> "<polygon points=\"${w / 2},0 $w,$h 0,$h\" fill=\"$fillColor\" $strokeAttr/>"
             "rttriangle" -> "<polygon points=\"0,0 $w,$h 0,$h\" fill=\"$fillColor\" $strokeAttr/>"
             "diamond" -> "<polygon points=\"${w / 2},0 $w,${h / 2} ${w / 2},$h 0,${h / 2}\" fill=\"$fillColor\" $strokeAttr/>"
+            "parallelogram" -> "<polygon points=\"${w * 0.18},0 $w,0 ${w * 0.82},$h 0,$h\" fill=\"$fillColor\" $strokeAttr/>"
+            "trapezoid" -> "<polygon points=\"${w * 0.18},0 ${w * 0.82},0 $w,$h 0,$h\" fill=\"$fillColor\" $strokeAttr/>"
+            "chevron" -> "<polygon points=\"0,0 ${w * 0.78},0 $w,${h / 2} ${w * 0.78},$h 0,$h ${w * 0.22},${h / 2}\" fill=\"$fillColor\" $strokeAttr/>"
+            "homeplate" -> "<polygon points=\"0,0 ${w * 0.78},0 $w,${h / 2} ${w * 0.78},$h 0,$h\" fill=\"$fillColor\" $strokeAttr/>"
+            "pentagon" -> "<polygon points=\"${w / 2},0 $w,${h * 0.38} ${w * 0.81},$h ${w * 0.19},$h 0,${h * 0.38}\" fill=\"$fillColor\" $strokeAttr/>"
+            "hexagon" -> "<polygon points=\"${w * 0.2},0 ${w * 0.8},0 $w,${h / 2} ${w * 0.8},$h ${w * 0.2},$h 0,${h / 2}\" fill=\"$fillColor\" $strokeAttr/>"
+            "octagon" -> "<polygon points=\"${w * 0.29},0 ${w * 0.71},0 $w,${h * 0.29} $w,${h * 0.71} ${w * 0.71},$h ${w * 0.29},$h 0,${h * 0.71} 0,${h * 0.29}\" fill=\"$fillColor\" $strokeAttr/>"
+            "plus", "mathplus" -> "<polygon points=\"${w * 0.33},0 ${w * 0.67},0 ${w * 0.67},${h * 0.33} $w,${h * 0.33} $w,${h * 0.67} ${w * 0.67},${h * 0.67} ${w * 0.67},$h ${w * 0.33},$h ${w * 0.33},${h * 0.67} 0,${h * 0.67} 0,${h * 0.33} ${w * 0.33},${h * 0.33}\" fill=\"$fillColor\" $strokeAttr/>"
             "rightarrow" -> "<polygon points=\"0,${h * 0.25} ${w * 0.65},${h * 0.25} ${w * 0.65},0 $w,${h / 2} ${w * 0.65},$h ${w * 0.65},${h * 0.75} 0,${h * 0.75}\" fill=\"$fillColor\" $strokeAttr/>"
             "leftarrow" -> "<polygon points=\"$w,${h * 0.25} ${w * 0.35},${h * 0.25} ${w * 0.35},0 0,${h / 2} ${w * 0.35},$h ${w * 0.35},${h * 0.75} $w,${h * 0.75}\" fill=\"$fillColor\" $strokeAttr/>"
-            "hexagon" -> "<polygon points=\"${w * 0.2},0 ${w * 0.8},0 $w,${h / 2} ${w * 0.8},$h ${w * 0.2},$h 0,${h / 2}\" fill=\"$fillColor\" $strokeAttr/>"
+            "uparrow" -> "<polygon points=\"${w / 2},0 $w,${h * 0.35} ${w * 0.75},${h * 0.35} ${w * 0.75},$h ${w * 0.25},$h ${w * 0.25},${h * 0.35} 0,${h * 0.35}\" fill=\"$fillColor\" $strokeAttr/>"
+            "downarrow" -> "<polygon points=\"${w * 0.25},0 ${w * 0.75},0 ${w * 0.75},${h * 0.65} $w,${h * 0.65} ${w / 2},$h 0,${h * 0.65} ${w * 0.25},${h * 0.65}\" fill=\"$fillColor\" $strokeAttr/>"
+            "leftrightarrow" -> "<polygon points=\"0,${h / 2} ${w * 0.28},0 ${w * 0.28},${h * 0.28} ${w * 0.72},${h * 0.28} ${w * 0.72},0 $w,${h / 2} ${w * 0.72},$h ${w * 0.72},${h * 0.72} ${w * 0.28},${h * 0.72} ${w * 0.28},$h\" fill=\"$fillColor\" $strokeAttr/>"
+            "donut" -> {
+                val outerR = min(w, h) / 2.0
+                val sw = max(4.0, outerR * 0.35)
+                "<circle cx=\"${w / 2}\" cy=\"${h / 2}\" r=\"${max(2.0, outerR - sw / 2.0)}\" fill=\"none\" stroke=\"$fillColor\" stroke-width=\"$sw\"/>"
+            }
             "star5" -> {
                 val cx = w / 2; val cy = h / 2; val r1 = min(w, h) / 2; val r2 = r1 * 0.4
                 val pts = (0 until 10).joinToString(" ") { idx ->
@@ -1102,7 +1430,7 @@ object PptxHeavyHtmlEngine {
             "line" -> "<line x1=\"0\" y1=\"${h / 2}\" x2=\"$w\" y2=\"${h / 2}\" stroke=\"${strokeClr ?: fillColor}\" stroke-width=\"${max(1.0, strokeW)}\"/>"
             else -> "<rect x=\"0\" y=\"0\" width=\"$w\" height=\"$h\" rx=\"8\" fill=\"$fillColor\" $strokeAttr/>"
         }
-        return "<svg width=\"100%\" height=\"100%\" viewBox=\"0 0 $w $h\" preserveAspectRatio=\"none\" style=\"position:absolute;left:0;top:0;z-index:0;\">$shapeBody</svg>"
+        return "<svg width=\"100%\" height=\"100%\" viewBox=\"0 0 $w $h\" preserveAspectRatio=\"none\" style=\"position:absolute;left:0;top:0;z-index:0;\">$defs$shapeBody</svg>"
     }
 
     private fun resolveShapeFillCss(
@@ -1185,8 +1513,23 @@ object PptxHeavyHtmlEngine {
         val sldIdLst = presDoc?.documentElement?.let { OoxmlHeavyHelpers.firstChild(it, "sldIdLst") }
         val relIds = sldIdLst?.let { list ->
             OoxmlHeavyHelpers.childrenNamed(list, "sldId").mapNotNull { el ->
-                OoxmlHeavyHelpers.attr(el, "id").takeIf { it.startsWith("rId", true) }
-                    ?: el.getAttribute("r:id").takeIf { it.isNotBlank() }
+                var found: String? = null
+                el.getAttribute("r:id").takeIf { it.isNotBlank() }?.let { found = it }
+                if (found == null) {
+                    val attrs = el.attributes
+                    if (attrs != null) {
+                        for (i in 0 until attrs.length) {
+                            val a = attrs.item(i)
+                            val n = a.nodeName ?: continue
+                            val v = a.nodeValue ?: continue
+                            if (n.contains(':') && n.substringAfter(':') == "id" && v.isNotBlank() && !v.all { it.isDigit() }) {
+                                found = v
+                                break
+                            }
+                        }
+                    }
+                }
+                found ?: OoxmlHeavyHelpers.attr(el, "id").takeIf { it.isNotBlank() && !it.all { ch -> ch.isDigit() } }
             }
         }.orEmpty()
         val resolved = relIds.mapNotNull { rId ->
@@ -1397,7 +1740,7 @@ object PptxHeavyHtmlEngine {
         return wrapPresentationShell(sb.toString(), slideW, slideH, singleSlideIndex != null, isDarkUi)
     }
 
-    private fun wrapPresentationShell(
+    internal fun wrapPresentationShell(
         slidesInnerHtml: String,
         slideWPt: Double,
         slideHPt: Double,

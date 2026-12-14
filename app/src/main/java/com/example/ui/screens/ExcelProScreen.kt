@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +33,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatAlignLeft
 import androidx.compose.material.icons.automirrored.filled.FormatAlignRight
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
@@ -46,6 +49,9 @@ import androidx.compose.material.icons.filled.FormatAlignCenter
 import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.FormatItalic
 import androidx.compose.material.icons.filled.Functions
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PivotTableChart
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
@@ -53,6 +59,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SortByAlpha
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.UnfoldMore
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -109,6 +117,7 @@ import com.example.engine.ChartKind
 import com.example.engine.ConditionalFormatConfig
 import com.example.engine.ConditionalFormatMode
 import com.example.engine.ExcelProEngine
+import com.example.engine.NativePivotTableInfo
 import com.example.engine.OfficeDocumentEngine
 import com.example.engine.PivotAggregation
 import com.example.engine.PivotTableConfig
@@ -124,6 +133,7 @@ import com.example.viewmodel.DocAiUiState
 import com.example.viewmodel.FolioViewModel
 import kotlinx.coroutines.launch
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 private enum class ExcelRibbonTab { HOME, FORMULAS, PIVOT, CHARTS, DATA }
 
@@ -177,6 +187,11 @@ fun SpreadsheetEditorScreen(
     var filterQuery by remember(doc.id) { mutableStateOf("") }
     var filterColumnIdx by remember(doc.id) { mutableIntStateOf(-1) } // -1 = any column
 
+    // Grid scroll controllers & navigation state
+    val lazyListState = rememberLazyListState()
+    val hScroll = rememberScrollState()
+    val density = LocalDensity.current
+
     // Modals & menus
     var showAiSheet by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
@@ -187,6 +202,8 @@ fun SpreadsheetEditorScreen(
     var showFindReplaceDialog by remember { mutableStateOf(false) }
     var showRenameSheetDialog by remember { mutableStateOf(false) }
     var showFilterDialog by remember { mutableStateOf(false) }
+    var showGoToDialog by remember { mutableStateOf(false) }
+    var activePivotMeta by remember { mutableStateOf<NativePivotTableInfo?>(null) }
 
     LaunchedEffect(doc.id) {
         isLoading = true
@@ -202,8 +219,84 @@ fun SpreadsheetEditorScreen(
     val currentSheet = workbook.sheets.getOrElse(activeSheetIdx) { workbook.sheets.first() }
     val selectedRaw = currentSheet.rows.getOrNull(selectedRow)?.getOrNull(selectedCol).orEmpty()
     val cellKey = "$selectedRow:$selectedCol"
+    val selectedFormulaNote = currentSheet.cellFormulas[cellKey]?.takeIf { it != selectedRaw }
     val selectedStyle = currentSheet.cellStyles[cellKey] ?: CellStyle()
     val cellRefLabel = "${OfficeDocumentEngine.colIndexToName(selectedCol)}${selectedRow + 1}"
+
+    // Single-pass memoized evaluation cache across the active sheet
+    val evalCache = remember(currentSheet, workbook) {
+        ExcelProEngine.precomputeSheetCache(currentSheet, workbook)
+    }
+
+    fun colWidthFor(cIdx: Int): androidx.compose.ui.unit.Dp {
+        val rawPx = currentSheet.colWidthsPx[cIdx] ?: if (isPro) 122 else 116
+        return viewport.scaledDp(rawPx.toFloat().coerceIn(82f, 220f))
+    }
+
+    fun evalCellFast(rIdx: Int, cIdx: Int, raw: String): String {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("=")) return raw
+        return evalCache["${currentSheet.name}:$rIdx:$cIdx"]
+            ?: ExcelProEngine.evaluateCell(raw, currentSheet, workbook, 0, rIdx, cIdx)
+    }
+
+    // Precompute visible row indices when live Auto-Filter is active
+    val visibleRowIndices = remember(currentSheet, workbook, evalCache, filterQuery, filterColumnIdx) {
+        if (filterQuery.isBlank()) {
+            currentSheet.rows.indices.toList()
+        } else {
+            val q = filterQuery.trim().lowercase()
+            currentSheet.rows.indices.filter { rIdx ->
+                if (rIdx == 0) true
+                else {
+                    val row = currentSheet.rows[rIdx]
+                    if (filterColumnIdx in row.indices) {
+                        evalCellFast(rIdx, filterColumnIdx, row[filterColumnIdx]).lowercase().contains(q)
+                    } else {
+                        row.withIndex().any { (ci, raw) -> evalCellFast(rIdx, ci, raw).lowercase().contains(q) }
+                    }
+                }
+            }
+        }
+    }
+
+    val rowsToRender = remember(isPro, currentSheet.freezeHeaderRow, visibleRowIndices) {
+        if (isPro && currentSheet.freezeHeaderRow) {
+            visibleRowIndices.filter { it != 0 }
+        } else {
+            visibleRowIndices
+        }
+    }
+
+    fun navigateToCell(targetSheetIdx: Int, r: Int, c: Int) {
+        val safeSheet = targetSheetIdx.coerceIn(0, workbook.sheets.lastIndex.coerceAtLeast(0))
+        val targetSheet = workbook.sheets[safeSheet]
+        val maxR = targetSheet.rows.lastIndex.coerceAtLeast(0)
+        val maxC = ((targetSheet.rows.maxOfOrNull { it.size } ?: 1) - 1).coerceAtLeast(0)
+        val safeR = r.coerceIn(0, maxR)
+        val safeC = c.coerceIn(0, maxC)
+        if (safeSheet != activeSheetIdx) {
+            activeSheetIdx = safeSheet
+            filterQuery = ""
+        }
+        selectedRow = safeR
+        selectedCol = safeC
+        scope.launch {
+            val listIdx = if (safeSheet == activeSheetIdx) {
+                rowsToRender.indexOf(safeR).takeIf { it >= 0 } ?: safeR
+            } else safeR
+            runCatching { lazyListState.animateScrollToItem(listIdx.coerceAtLeast(0)) }
+
+            val startCol = if (isPro && targetSheet.freezeFirstCol) 1 else 0
+            var offsetDp = 0.dp
+            for (ci in startCol until safeC) {
+                val w = targetSheet.colWidthsPx[ci] ?: if (isPro) 122 else 116
+                offsetDp += viewport.scaledDp(w.toFloat().coerceIn(82f, 220f))
+            }
+            val offsetPx = with(density) { offsetDp.toPx() }.roundToInt()
+            runCatching { hScroll.animateScrollTo(offsetPx.coerceAtLeast(0)) }
+        }
+    }
 
     fun commitWorkbook(newWorkbook: WorkbookData, recordUndo: Boolean = true) {
         if (recordUndo) {
@@ -218,7 +311,7 @@ fun SpreadsheetEditorScreen(
         val nextSheets = workbook.sheets.toMutableList()
         if (activeSheetIdx in nextSheets.indices) {
             nextSheets[activeSheetIdx] = transform(nextSheets[activeSheetIdx])
-            commitWorkbook(WorkbookData(nextSheets), recordUndo = recordUndo)
+            commitWorkbook(workbook.copy(sheets = nextSheets), recordUndo = recordUndo)
         }
     }
 
@@ -252,42 +345,28 @@ fun SpreadsheetEditorScreen(
 
     val plainTextForAi = remember(workbook) {
         workbook.sheets.joinToString("\n\n") { s ->
-            "${s.name}:\n" + s.rows.joinToString("\n") { r ->
-                r.joinToString(" | ") { OfficeDocumentEngine.evaluateCell(it, s, workbook) }
-            }
-        }
-    }
-
-    // Precompute visible row indices when live Auto-Filter is active
-    val visibleRowIndices = remember(currentSheet, workbook, filterQuery, filterColumnIdx) {
-        if (filterQuery.isBlank()) {
-            currentSheet.rows.indices.toList()
-        } else {
-            val q = filterQuery.trim().lowercase()
-            currentSheet.rows.indices.filter { rIdx ->
-                if (rIdx == 0) true
-                else {
-                    val row = currentSheet.rows[rIdx]
-                    if (filterColumnIdx in row.indices) {
-                        OfficeDocumentEngine.evaluateCell(row[filterColumnIdx], currentSheet, workbook).lowercase().contains(q)
-                    } else {
-                        row.any { OfficeDocumentEngine.evaluateCell(it, currentSheet, workbook).lowercase().contains(q) }
-                    }
-                }
-            }
+            val cache = ExcelProEngine.precomputeSheetCache(s, workbook)
+            "${s.name}:\n" + s.rows.mapIndexed { rIdx, r ->
+                r.mapIndexed { cIdx, cell ->
+                    if (cell.trimStart().startsWith("=")) {
+                        cache["${s.name}:$rIdx:$cIdx"] ?: ExcelProEngine.evaluateCell(cell, s, workbook, 0, rIdx, cIdx)
+                    } else cell
+                }.joinToString(" | ")
+            }.joinToString("\n")
         }
     }
 
     // Numeric range min/max for conditional formatting (Heatmap / Data Bars)
-    val condColBounds = remember(currentSheet, workbook, currentSheet.conditionalFormat) {
+    val condColBounds = remember(currentSheet, evalCache, currentSheet.conditionalFormat) {
         val cf = currentSheet.conditionalFormat
         if (cf.mode == ConditionalFormatMode.NONE) null
         else {
             val vals = mutableListOf<Double>()
-            currentSheet.rows.drop(1).forEach { row ->
+            currentSheet.rows.drop(1).forEachIndexed { rOff, row ->
+                val rIdx = rOff + 1
                 row.forEachIndexed { cIdx, raw ->
                     if (cf.columnIndex == -1 || cf.columnIndex == cIdx) {
-                        OfficeDocumentEngine.evaluateCell(raw, currentSheet, workbook)
+                        evalCellFast(rIdx, cIdx, raw)
                             .replace(",", ".").toDoubleOrNull()?.let { vals.add(it) }
                     }
                 }
@@ -296,8 +375,8 @@ fun SpreadsheetEditorScreen(
         }
     }
 
-    val quickStats = remember(currentSheet, workbook, selectedCol, isPro) {
-        if (!isPro) emptyMap() else ExcelProEngine.columnQuickStats(currentSheet, workbook, selectedCol)
+    val quickStats = remember(currentSheet, evalCache, selectedCol, isPro) {
+        if (!isPro) emptyMap() else ExcelProEngine.columnQuickStats(currentSheet, workbook, selectedCol, evalCache)
     }
 
     Scaffold(
@@ -738,6 +817,13 @@ fun SpreadsheetEditorScreen(
                                     }
                                     item {
                                         FilterChip(
+                                            selected = currentSheet.freezeFirstCol,
+                                            onClick = { updateActiveSheet { it.copy(freezeFirstCol = !it.freezeFirstCol) } },
+                                            label = { Text(if (isUk) "Закріпити ст. A" else "Freeze Col A", style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                    item {
+                                        FilterChip(
                                             selected = false,
                                             onClick = { showFindReplaceDialog = true },
                                             label = { Text(if (isUk) "Пошук і заміна" else "Find & Replace", style = MaterialTheme.typography.labelSmall) },
@@ -786,7 +872,7 @@ fun SpreadsheetEditorScreen(
                                                 selected = false,
                                                 onClick = {
                                                     val next = workbook.sheets.filterIndexed { i, _ -> i != activeSheetIdx }
-                                                    commitWorkbook(WorkbookData(next))
+                                                    commitWorkbook(workbook.copy(sheets = next))
                                                     activeSheetIdx = activeSheetIdx.coerceIn(0, next.lastIndex)
                                                 },
                                                 label = { Text(if (isUk) "Видалити аркуш" else "Delete Sheet", style = MaterialTheme.typography.labelSmall) },
@@ -802,46 +888,75 @@ fun SpreadsheetEditorScreen(
                 }
             }
 
-            // ===== FORMULA BAR (Shared in both Simple & Pro) =====
-            Row(
+            // ===== FORMULA BAR & GRID NAVIGATION ENTRY (Shared in both Simple & Pro) =====
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surfaceContainer)
                     .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = cellRefLabel,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontFamily = prefs.codeFont.fontFamily,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    Surface(
+                        onClick = { showGoToDialog = true },
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.testTag("cell_nav_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = cellRefLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = prefs.codeFont.fontFamily,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Icon(
+                                imageVector = Icons.Filled.UnfoldMore,
+                                contentDescription = if (isUk) "Перейти до клітинки або діапазону" else "Go to cell or range",
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                    if (isPro) {
+                        IconButton(
+                            onClick = { showFormulaPicker = true },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Filled.Functions, "fx", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = selectedRaw,
+                        onValueChange = { updateCell(selectedRow, selectedCol, it) },
+                        placeholder = { Text(strings.formulaHint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        singleLine = true,
+                        textStyle = TextStyle(fontFamily = prefs.codeFont.fontFamily, fontSize = 14.sp),
+                        modifier = Modifier.weight(1f).testTag("spreadsheet_formula_bar")
                     )
                 }
-                if (isPro) {
-                    IconButton(
-                        onClick = { showFormulaPicker = true },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(Icons.Filled.Functions, "fx", tint = MaterialTheme.colorScheme.primary)
-                    }
+                if (!selectedFormulaNote.isNullOrBlank()) {
+                    Text(
+                        text = "fx: $selectedFormulaNote",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = prefs.codeFont.fontFamily,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 6.dp)
+                    )
                 }
-                OutlinedTextField(
-                    value = selectedRaw,
-                    onValueChange = { updateCell(selectedRow, selectedCol, it) },
-                    placeholder = { Text(strings.formulaHint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    singleLine = true,
-                    textStyle = TextStyle(fontFamily = prefs.codeFont.fontFamily, fontSize = 14.sp),
-                    modifier = Modifier.weight(1f).testTag("spreadsheet_formula_bar")
-                )
             }
 
-            // ===== SHEET TABS + QUICK ACTIONS =====
+            // ===== SHEET TABS + NATIVE PIVOT BADGES + BLOCK JUMP ARROWS =====
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -850,16 +965,88 @@ fun SpreadsheetEditorScreen(
                 itemsIndexed(workbook.sheets) { idx, s ->
                     FilterChip(
                         selected = idx == activeSheetIdx,
-                        onClick = { activeSheetIdx = idx; selectedRow = 0; selectedCol = 0; filterQuery = "" },
-                        label = { Text(s.name) }
+                        onClick = { navigateToCell(idx, 0, 0) },
+                        label = {
+                            Text(
+                                if (s.pivotTables.isNotEmpty()) "${s.name} • Pivot" else s.name,
+                                maxLines = 1
+                            )
+                        }
                     )
+                }
+                if (currentSheet.pivotTables.isNotEmpty()) {
+                    items(currentSheet.pivotTables) { pMeta ->
+                        FilterChip(
+                            selected = true,
+                            onClick = {
+                                activePivotMeta = pMeta
+                                showPivotModal = true
+                            },
+                            leadingIcon = { Icon(Icons.Filled.PivotTableChart, null, Modifier.size(15.dp)) },
+                            label = {
+                                Text(
+                                    "${pMeta.name}${if (pMeta.ref.isNotBlank()) " (${pMeta.ref})" else ""}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier.testTag("pivot_inspect_chip")
+                        )
+                    }
+                }
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = { showGoToDialog = true },
+                        leadingIcon = { Icon(Icons.Filled.MyLocation, null, Modifier.size(15.dp)) },
+                        label = { Text(if (isUk) "Навігація" else "Go To", style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier.testTag("grid_nav_chip")
+                    )
+                }
+                // Quick Excel-style Ctrl+Arrow block edge jumps
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    val (nr, nc) = ExcelProEngine.findNextNonEmptyCell(currentSheet, selectedRow, selectedCol, 0, -1)
+                                    navigateToCell(activeSheetIdx, nr, nc)
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, if (isUk) "До краю ліворуч" else "Jump left", Modifier.size(18.dp)) }
+                            IconButton(
+                                onClick = {
+                                    val (nr, nc) = ExcelProEngine.findNextNonEmptyCell(currentSheet, selectedRow, selectedCol, -1, 0)
+                                    navigateToCell(activeSheetIdx, nr, nc)
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) { Icon(Icons.Filled.KeyboardArrowUp, if (isUk) "До краю вгору" else "Jump up", Modifier.size(18.dp)) }
+                            IconButton(
+                                onClick = {
+                                    val (nr, nc) = ExcelProEngine.findNextNonEmptyCell(currentSheet, selectedRow, selectedCol, 1, 0)
+                                    navigateToCell(activeSheetIdx, nr, nc)
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) { Icon(Icons.Filled.KeyboardArrowDown, if (isUk) "До краю вниз" else "Jump down", Modifier.size(18.dp)) }
+                            IconButton(
+                                onClick = {
+                                    val (nr, nc) = ExcelProEngine.findNextNonEmptyCell(currentSheet, selectedRow, selectedCol, 0, 1)
+                                    navigateToCell(activeSheetIdx, nr, nc)
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, if (isUk) "До краю праворуч" else "Jump right", Modifier.size(18.dp)) }
+                        }
+                    }
                 }
                 item {
                     FilterChip(
                         selected = false,
                         onClick = {
                             val newName = "Sheet ${workbook.sheets.size + 1}"
-                            commitWorkbook(WorkbookData(workbook.sheets + SheetData(newName, List(8) { List(5) { "" } })))
+                            commitWorkbook(workbook.copy(sheets = workbook.sheets + SheetData(newName, List(8) { List(5) { "" } })))
                             activeSheetIdx = workbook.sheets.lastIndex
                         },
                         label = { Text(strings.addSheet) },
@@ -910,38 +1097,57 @@ fun SpreadsheetEditorScreen(
                     }
                 }
             } else {
-                val hScroll = rememberScrollState()
                 val colCount = currentSheet.rows.maxOfOrNull { it.size } ?: 4
-                val cellWidth = viewport.scaledDp(if (isPro) 122f else 116f)
-                val rowsToRender = remember(isPro, currentSheet.freezeHeaderRow, visibleRowIndices) {
-                    if (isPro && currentSheet.freezeHeaderRow) {
-                        visibleRowIndices.filter { it != 0 }
-                    } else {
-                        visibleRowIndices
-                    }
-                }
+                val freezeFirstColActive = isPro && currentSheet.freezeFirstCol && colCount > 1
 
-                Box(
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .horizontalScroll(hScroll)
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    Column(modifier = Modifier.fillMaxHeight()) {
-                        // Column header row (pinned above vertical scroll!)
-                        Row {
+                    // Column header row (pinned above vertical scroll; col 0 also pinned when freezeFirstColActive)
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .width(42.dp)
+                                .height(34.dp)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                            contentAlignment = Alignment.Center
+                        ) { Text("#", style = MaterialTheme.typography.labelSmall) }
+
+                        if (freezeFirstColActive) {
                             Box(
                                 modifier = Modifier
-                                    .width(42.dp)
+                                    .width(colWidthFor(0))
                                     .height(34.dp)
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                    .background(
+                                        if (selectedCol == 0) MaterialTheme.colorScheme.primaryContainer
+                                        else MaterialTheme.colorScheme.surfaceContainerHigh
+                                    )
+                                    .clickable { selectedCol = 0 },
                                 contentAlignment = Alignment.Center
-                            ) { Text("#", style = MaterialTheme.typography.labelSmall) }
-                            for (c in 0 until colCount) {
+                            ) {
+                                Text(
+                                    text = OfficeDocumentEngine.colIndexToName(0),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .width(2.dp)
+                                    .height(34.dp)
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                            )
+                        }
+
+                        Row(modifier = Modifier.weight(1f).horizontalScroll(hScroll)) {
+                            val startCol = if (freezeFirstColActive) 1 else 0
+                            for (c in startCol until colCount) {
                                 Box(
                                     modifier = Modifier
-                                        .width(cellWidth)
+                                        .width(colWidthFor(c))
                                         .height(34.dp)
                                         .background(
                                             if (c == selectedCol) MaterialTheme.colorScheme.primaryContainer
@@ -958,46 +1164,55 @@ fun SpreadsheetEditorScreen(
                                 }
                             }
                         }
+                    }
 
-                        // Frozen Row 1 if freezeHeaderRow is enabled in Pro mode
-                        if (isPro && currentSheet.freezeHeaderRow && currentSheet.rows.isNotEmpty()) {
-                            SpreadsheetRowLine(
-                                rIdx = 0,
-                                row = currentSheet.rows[0],
-                                colCount = colCount,
-                                cellWidth = cellWidth,
-                                selectedRow = selectedRow,
-                                selectedCol = selectedCol,
-                                currentSheet = currentSheet,
-                                workbook = workbook,
-                                prefs = prefs,
-                                isPro = true,
-                                condColBounds = null,
-                                onSelect = { r, c -> selectedRow = r; selectedCol = c }
-                            )
-                            HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
-                        }
+                    // Frozen Row 1 if freezeHeaderRow is enabled in Pro mode
+                    if (isPro && currentSheet.freezeHeaderRow && currentSheet.rows.isNotEmpty()) {
+                        SpreadsheetRowLine(
+                            rIdx = 0,
+                            row = currentSheet.rows[0],
+                            colCount = colCount,
+                            colWidthProvider = ::colWidthFor,
+                            freezeFirstCol = freezeFirstColActive,
+                            hScroll = hScroll,
+                            selectedRow = selectedRow,
+                            selectedCol = selectedCol,
+                            currentSheet = currentSheet,
+                            workbook = workbook,
+                            evalCache = evalCache,
+                            prefs = prefs,
+                            isPro = true,
+                            condColBounds = null,
+                            onSelect = { r, c -> selectedRow = r; selectedCol = c }
+                        )
+                        HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                    }
 
-                        // Virtualized vertically scrollable data rows
-                        LazyColumn(modifier = Modifier.weight(1f)) {
-                            items(rowsToRender, key = { it }) { rIdx ->
-                                val row = currentSheet.rows.getOrNull(rIdx)
-                                if (row != null) {
-                                    SpreadsheetRowLine(
-                                        rIdx = rIdx,
-                                        row = row,
-                                        colCount = colCount,
-                                        cellWidth = cellWidth,
-                                        selectedRow = selectedRow,
-                                        selectedCol = selectedCol,
-                                        currentSheet = currentSheet,
-                                        workbook = workbook,
-                                        prefs = prefs,
-                                        isPro = isPro,
-                                        condColBounds = condColBounds,
-                                        onSelect = { r, c -> selectedRow = r; selectedCol = c }
-                                    )
-                                }
+                    // Virtualized vertically scrollable data rows
+                    LazyColumn(
+                        state = lazyListState,
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    ) {
+                        items(rowsToRender, key = { it }) { rIdx ->
+                            val row = currentSheet.rows.getOrNull(rIdx)
+                            if (row != null) {
+                                SpreadsheetRowLine(
+                                    rIdx = rIdx,
+                                    row = row,
+                                    colCount = colCount,
+                                    colWidthProvider = ::colWidthFor,
+                                    freezeFirstCol = freezeFirstColActive,
+                                    hScroll = hScroll,
+                                    selectedRow = selectedRow,
+                                    selectedCol = selectedCol,
+                                    currentSheet = currentSheet,
+                                    workbook = workbook,
+                                    evalCache = evalCache,
+                                    prefs = prefs,
+                                    isPro = isPro,
+                                    condColBounds = condColBounds,
+                                    onSelect = { r, c -> selectedRow = r; selectedCol = c }
+                                )
                             }
                         }
                     }
@@ -1076,18 +1291,46 @@ fun SpreadsheetEditorScreen(
         }
     }
 
-    // ===== 2. PIVOT TABLE BUILDER MODAL (Зведені таблиці) =====
+    // ===== 2. PIVOT TABLE BUILDER & NATIVE PIVOT INSPECTOR MODAL (Зведені таблиці) =====
     if (showPivotModal) {
         val headers = currentSheet.rows.firstOrNull().orEmpty().mapIndexed { i, h ->
             h.ifBlank { OfficeDocumentEngine.colIndexToName(i) }
         }.ifEmpty { listOf("A", "B") }
 
-        var rowFieldCol by remember { mutableIntStateOf(0) }
-        var colFieldCol by remember { mutableStateOf<Int?>(null) }
-        var valueFieldCol by remember { mutableIntStateOf(1.coerceAtMost(headers.lastIndex)) }
-        var agg by remember { mutableStateOf(PivotAggregation.SUM) }
+        var rowFieldCol by remember(activePivotMeta, currentSheet.name) {
+            mutableIntStateOf(
+                activePivotMeta?.rowFieldIndices?.firstOrNull()?.coerceIn(0, headers.lastIndex) ?: 0
+            )
+        }
+        var colFieldCol by remember(activePivotMeta, currentSheet.name) {
+            mutableStateOf(
+                activePivotMeta?.colFieldIndices?.firstOrNull()?.coerceIn(0, headers.lastIndex)
+            )
+        }
+        var valueFieldCol by remember(activePivotMeta, currentSheet.name) {
+            mutableIntStateOf(
+                activePivotMeta?.dataFieldIndices?.firstOrNull()?.coerceIn(0, headers.lastIndex)
+                    ?: 1.coerceAtMost(headers.lastIndex)
+            )
+        }
+        var agg by remember(activePivotMeta, currentSheet.name) {
+            mutableStateOf(activePivotMeta?.aggregation ?: PivotAggregation.SUM)
+        }
+        var filterFieldCol by remember { mutableStateOf<Int?>(null) }
+        var filterFieldVal by remember { mutableStateOf("") }
+        var activeSourceRange by remember(activePivotMeta) {
+            mutableStateOf(activePivotMeta?.sourceRef?.substringAfter('!', "")?.takeIf { it.contains(':') })
+        }
 
-        val pivotPreview = remember(currentSheet, workbook, rowFieldCol, colFieldCol, valueFieldCol, agg, isUk) {
+        val allNativePivots = remember(workbook) {
+            workbook.sheets.flatMapIndexed { sIdx, sh ->
+                sh.pivotTables.map { sIdx to it }
+            }
+        }
+
+        val pivotPreview = remember(
+            currentSheet, workbook, evalCache, rowFieldCol, colFieldCol, valueFieldCol, agg, filterFieldCol, filterFieldVal, activeSourceRange, isUk
+        ) {
             ExcelProEngine.buildPivotTable(
                 sourceSheet = currentSheet,
                 workbook = workbook,
@@ -1095,14 +1338,18 @@ fun SpreadsheetEditorScreen(
                     rowFieldCol = rowFieldCol,
                     columnFieldCol = colFieldCol,
                     valueFieldCol = valueFieldCol,
-                    aggregation = agg
+                    aggregation = agg,
+                    filterFieldCol = filterFieldCol,
+                    filterValue = filterFieldVal.takeIf { it.isNotBlank() },
+                    sourceRange = activeSourceRange
                 ),
-                isUk = isUk
+                isUk = isUk,
+                evalCache = evalCache
             )
         }
 
         ModalBottomSheet(
-            onDismissRequest = { showPivotModal = false },
+            onDismissRequest = { showPivotModal = false; activePivotMeta = null },
             containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
         ) {
             Column(
@@ -1117,6 +1364,78 @@ fun SpreadsheetEditorScreen(
                     text = if (isUk) "Зведена таблиця (Pivot Table)" else "Pivot Table Builder",
                     style = MaterialTheme.typography.headlineSmall
                 )
+
+                if (allNativePivots.isNotEmpty()) {
+                    Text(
+                        text = if (isUk) "Виявлені зведені таблиці в книзі:" else "Detected Native Pivot Tables:",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    allNativePivots.forEach { (sIdx, pMeta) ->
+                        val sheetTitle = workbook.sheets.getOrNull(sIdx)?.name.orEmpty()
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "${pMeta.name}  •  $sheetTitle${if (pMeta.ref.isNotBlank()) "!${pMeta.ref}" else ""}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                val metaDesc = buildString {
+                                    if (pMeta.rowFields.isNotEmpty()) append("Rows: ${pMeta.rowFields.joinToString()}  ")
+                                    if (pMeta.columnFields.isNotEmpty()) append("Cols: ${pMeta.columnFields.joinToString()}  ")
+                                    if (pMeta.dataFields.isNotEmpty()) append("Values: ${pMeta.dataFields.joinToString()} (${pMeta.aggregation.name})")
+                                }
+                                if (metaDesc.isNotBlank()) {
+                                    Text(metaDesc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (pMeta.sourceRef.isNotBlank()) {
+                                    Text(
+                                        text = (if (isUk) "Джерело: " else "Source: ") + pMeta.sourceRef,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = prefs.codeFont.fontFamily
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val target = ExcelProEngine.resolveNavigationTarget(
+                                                pMeta.ref.substringBefore(':').ifBlank { "A1" },
+                                                workbook,
+                                                sIdx
+                                            )
+                                            showPivotModal = false
+                                            activePivotMeta = null
+                                            if (target != null) navigateToCell(target.sheetIndex, target.row, target.col)
+                                        }
+                                    ) {
+                                        Text(if (isUk) "Перейти до таблиці" else "Jump to Pivot")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val rebuilt = ExcelProEngine.buildPivotFromNativeMeta(pMeta, workbook, currentSheet, isUk)
+                                            val pivotName = "${pMeta.name} (Refresh)"
+                                            val newSheet = ExcelProEngine.pivotResultToSheet(pivotName, rebuilt)
+                                            commitWorkbook(workbook.copy(sheets = workbook.sheets + newSheet))
+                                            activeSheetIdx = workbook.sheets.lastIndex
+                                            selectedRow = 0
+                                            selectedCol = 0
+                                            showPivotModal = false
+                                            activePivotMeta = null
+                                        }
+                                    ) {
+                                        Text(if (isUk) "Оновити з джерела" else "Rebuild from Source")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+
                 Text(
                     text = if (isUk) "Рядки (групування):" else "Row Field (Group by):",
                     style = MaterialTheme.typography.labelLarge
@@ -1164,6 +1483,36 @@ fun SpreadsheetEditorScreen(
                             label = { Text(name, maxLines = 1) }
                         )
                     }
+                }
+
+                Text(
+                    text = if (isUk) "Фільтр поля (необов'язково):" else "Page Filter Field (Optional):",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item {
+                        FilterChip(
+                            selected = filterFieldCol == null,
+                            onClick = { filterFieldCol = null; filterFieldVal = "" },
+                            label = { Text(if (isUk) "Усі записи" else "All") }
+                        )
+                    }
+                    itemsIndexed(headers) { idx, name ->
+                        FilterChip(
+                            selected = filterFieldCol == idx,
+                            onClick = { filterFieldCol = idx },
+                            label = { Text(name, maxLines = 1) }
+                        )
+                    }
+                }
+                if (filterFieldCol != null) {
+                    OutlinedTextField(
+                        value = filterFieldVal,
+                        onValueChange = { filterFieldVal = it },
+                        label = { Text(if (isUk) "Значення фільтру" else "Filter value") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
 
                 Text(
@@ -1247,11 +1596,12 @@ fun SpreadsheetEditorScreen(
                     onClick = {
                         val pivotName = if (isUk) "Зведена ${workbook.sheets.size + 1}" else "Pivot ${workbook.sheets.size + 1}"
                         val newSheet = ExcelProEngine.pivotResultToSheet(pivotName, pivotPreview)
-                        commitWorkbook(WorkbookData(workbook.sheets + newSheet))
+                        commitWorkbook(workbook.copy(sheets = workbook.sheets + newSheet))
                         activeSheetIdx = workbook.sheets.lastIndex
                         selectedRow = 0
                         selectedCol = 0
                         showPivotModal = false
+                        activePivotMeta = null
                         viewModel.postMessage(if (isUk) "Створено аркуш «$pivotName»" else "Created sheet \"$pivotName\"")
                     },
                     modifier = Modifier.fillMaxWidth().testTag("pivot_insert_sheet_btn")
@@ -1598,6 +1948,144 @@ fun SpreadsheetEditorScreen(
         )
     }
 
+    // ===== 8. GO TO / GRID NAVIGATION DIALOG =====
+    if (showGoToDialog) {
+        var refInput by remember { mutableStateOf("") }
+        var findInput by remember { mutableStateOf("") }
+        val findMatches = remember(findInput, currentSheet, evalCache) {
+            if (findInput.isBlank()) emptyList()
+            else ExcelProEngine.findMatchingCells(currentSheet, workbook, findInput, evalCache)
+        }
+        AlertDialog(
+            onDismissRequest = { showGoToDialog = false },
+            title = { Text(if (isUk) "Навігація по таблиці" else "Go To & Grid Navigation") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = refInput,
+                        onValueChange = { refInput = it },
+                        label = { Text(if (isUk) "Адреса (напр. D250, Sheet2!B10)" else "Reference (e.g. D250, Sheet2!B10)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("goto_input")
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = false,
+                            onClick = { showGoToDialog = false; navigateToCell(activeSheetIdx, 0, 0) },
+                            label = { Text("A1") }
+                        )
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                val lastDataRow = currentSheet.rows.indexOfLast { r -> r.any { it.isNotBlank() } }.coerceAtLeast(0)
+                                showGoToDialog = false
+                                navigateToCell(activeSheetIdx, lastDataRow, selectedCol)
+                            },
+                            label = { Text(if (isUk) "Кінець ↓" else "Last Row") }
+                        )
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                val lastCol = (currentSheet.rows.getOrNull(selectedRow)?.indexOfLast { it.isNotBlank() } ?: 0).coerceAtLeast(0)
+                                showGoToDialog = false
+                                navigateToCell(activeSheetIdx, selectedRow, lastCol)
+                            },
+                            label = { Text(if (isUk) "Кінець →" else "Last Col") }
+                        )
+                    }
+                    if (workbook.namedRanges.isNotEmpty()) {
+                        Text(
+                            text = if (isUk) "Іменовані діапазони:" else "Named Ranges:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        workbook.namedRanges.entries.take(8).forEach { (nKey, nRef) ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    ExcelProEngine.resolveNavigationTarget(nRef.removePrefix("="), workbook, activeSheetIdx)?.let { t ->
+                                        showGoToDialog = false
+                                        navigateToCell(t.sheetIndex, t.row, t.col)
+                                    }
+                                },
+                                label = { Text("$nKey -> ${nRef.removePrefix("=")}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    val allPivots = workbook.sheets.flatMapIndexed { idx, s -> s.pivotTables.map { idx to it } }
+                    if (allPivots.isNotEmpty()) {
+                        Text(
+                            text = if (isUk) "Зведені таблиці:" else "Pivot Tables:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        allPivots.forEach { (sIdx, p) ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    ExcelProEngine.resolveNavigationTarget(p.ref.substringBefore(':').ifBlank { "A1" }, workbook, sIdx)?.let { t ->
+                                        showGoToDialog = false
+                                        navigateToCell(t.sheetIndex, t.row, t.col)
+                                    }
+                                },
+                                leadingIcon = { Icon(Icons.Filled.PivotTableChart, null, Modifier.size(15.dp)) },
+                                label = { Text("${p.name} (${workbook.sheets[sIdx].name}!${p.ref})", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    OutlinedTextField(
+                        value = findInput,
+                        onValueChange = { findInput = it },
+                        label = { Text(if (isUk) "Швидкий пошук клітинки" else "Find cell value/formula") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (findMatches.isNotEmpty()) {
+                        Text(
+                            text = if (isUk) "Збігів: ${findMatches.size}" else "Matches: ${findMatches.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(findMatches.take(16)) { (mr, mc) ->
+                                FilterChip(
+                                    selected = mr == selectedRow && mc == selectedCol,
+                                    onClick = {
+                                        showGoToDialog = false
+                                        navigateToCell(activeSheetIdx, mr, mc)
+                                    },
+                                    label = { Text("${OfficeDocumentEngine.colIndexToName(mc)}${mr + 1}") }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = ExcelProEngine.resolveNavigationTarget(refInput, workbook, activeSheetIdx)
+                        if (target != null) {
+                            showGoToDialog = false
+                            navigateToCell(target.sheetIndex, target.row, target.col)
+                        } else {
+                            viewModel.postMessage(if (isUk) "Некоректна адреса або діапазон" else "Invalid address or range")
+                        }
+                    }
+                ) { Text(if (isUk) "Перейти" else "Go") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGoToDialog = false }) { Text(strings.cancel) }
+            }
+        )
+    }
+
     if (showAiSheet) {
         DocAiModalSheet(
             docId = doc.id,
@@ -1621,17 +2109,20 @@ private fun SpreadsheetRowLine(
     rIdx: Int,
     row: List<String>,
     colCount: Int,
-    cellWidth: androidx.compose.ui.unit.Dp,
+    colWidthProvider: (Int) -> androidx.compose.ui.unit.Dp,
+    freezeFirstCol: Boolean,
+    hScroll: androidx.compose.foundation.ScrollState,
     selectedRow: Int,
     selectedCol: Int,
     currentSheet: SheetData,
     workbook: WorkbookData,
+    evalCache: Map<String, String>,
     prefs: UserPreferences,
     isPro: Boolean,
     condColBounds: Pair<Double, Double>?,
     onSelect: (Int, Int) -> Unit
 ) {
-    Row {
+    Row(modifier = Modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
                 .width(42.dp)
@@ -1644,109 +2135,167 @@ private fun SpreadsheetRowLine(
         ) {
             Text("${rIdx + 1}", style = MaterialTheme.typography.labelSmall)
         }
-        for (cIdx in 0 until colCount) {
-            val raw = row.getOrNull(cIdx).orEmpty()
-            val style = currentSheet.cellStyles["$rIdx:$cIdx"]
-            val evaluated = remember(raw, currentSheet, workbook) {
-                OfficeDocumentEngine.evaluateCell(raw, currentSheet, workbook)
-            }
-            val display = remember(evaluated, style, isPro) {
-                if (isPro) ExcelProEngine.formatCellForDisplay(evaluated, style) else evaluated
-            }
-            val numVal = evaluated.replace(",", ".").toDoubleOrNull()
-            val isSelected = rIdx == selectedRow && cIdx == selectedCol
 
-            // Conditional formatting color / data bar fraction
-            val cf = currentSheet.conditionalFormat
-            val cfApplies = isPro && rIdx > 0 && numVal != null &&
-                cf.mode != ConditionalFormatMode.NONE &&
-                (cf.columnIndex == -1 || cf.columnIndex == cIdx)
-
-            var dataBarFrac = 0f
-            val condBg: Color? = if (cfApplies && numVal != null) {
-                when (cf.mode) {
-                    ConditionalFormatMode.HEATMAP -> {
-                        val (mn, mx) = condColBounds ?: (0.0 to 1.0)
-                        val t = if (mx > mn) ((numVal - mn) / (mx - mn)).toFloat().coerceIn(0f, 1f) else 0.5f
-                        when {
-                            t < 0.33f -> Color(0xFFFADBD8).copy(alpha = 0.65f)
-                            t < 0.66f -> Color(0xFFFBF3C1).copy(alpha = 0.65f)
-                            else -> Color(0xFFD7EFE0).copy(alpha = 0.72f)
-                        }
-                    }
-                    ConditionalFormatMode.DATA_BARS -> {
-                        val (mn, mx) = condColBounds ?: (0.0 to 1.0)
-                        val span = max(mx - minOf(0.0, mn), 1.0)
-                        dataBarFrac = (numVal.coerceAtLeast(0.0) / span).toFloat().coerceIn(0f, 1f)
-                        null
-                    }
-                    ConditionalFormatMode.HIGHLIGHT_GT -> {
-                        if (numVal > cf.threshold) Color(0xFFD7EFE0).copy(alpha = 0.75f) else null
-                    }
-                    ConditionalFormatMode.HIGHLIGHT_LT -> {
-                        if (numVal < cf.threshold) Color(0xFFFADBD8).copy(alpha = 0.75f) else null
-                    }
-                    ConditionalFormatMode.NONE -> null
-                }
-            } else null
-
-            val explicitFill = if (isPro && !style?.fillColorHex.isNullOrBlank()) {
-                parseHexColorSafe(style!!.fillColorHex)
-            } else null
-
-            val cellBg = condBg
-                ?: explicitFill
-                ?: if (rIdx == 0) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surfaceContainerLowest
-
-            val textAlign = when (style?.align) {
-                CellHorizontalAlign.CENTER -> TextAlign.Center
-                CellHorizontalAlign.RIGHT -> TextAlign.End
-                CellHorizontalAlign.LEFT -> TextAlign.Start
-                else -> if (numVal != null && rIdx > 0) TextAlign.End else TextAlign.Start
-            }
-            val contentAlign = when (textAlign) {
-                TextAlign.Center -> Alignment.Center
-                TextAlign.End -> Alignment.CenterEnd
-                else -> Alignment.CenterStart
-            }
-
-            Surface(
-                border = BorderStroke(
-                    width = if (isSelected) 2.dp else 0.5.dp,
-                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                ),
-                color = cellBg,
+        if (freezeFirstCol && colCount > 0) {
+            SpreadsheetCellBox(
+                rIdx = rIdx,
+                cIdx = 0,
+                raw = row.getOrNull(0).orEmpty(),
+                cellWidth = colWidthProvider(0),
+                isSelected = rIdx == selectedRow && selectedCol == 0,
+                currentSheet = currentSheet,
+                workbook = workbook,
+                evalCache = evalCache,
+                prefs = prefs,
+                isPro = isPro,
+                condColBounds = condColBounds,
+                onSelect = onSelect
+            )
+            Box(
                 modifier = Modifier
-                    .width(cellWidth)
+                    .width(2.dp)
                     .height(42.dp)
-                    .clickable { onSelect(rIdx, cIdx) }
-            ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    if (dataBarFrac > 0.01f) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(dataBarFrac)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
-                        )
-                    }
-                    Box(
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
-                        contentAlignment = contentAlign
-                    ) {
-                        Text(
-                            text = display,
-                            fontFamily = if (raw.startsWith("=") || numVal != null) prefs.codeFont.fontFamily else prefs.readerFont.fontFamily,
-                            fontWeight = if (rIdx == 0 || raw.startsWith("=") || style?.bold == true) FontWeight.SemiBold else FontWeight.Normal,
-                            fontStyle = if (style?.italic == true) FontStyle.Italic else FontStyle.Normal,
-                            color = if (evaluated.startsWith("#")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                            style = MaterialTheme.typography.bodySmall,
-                            textAlign = textAlign,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+            )
+        }
+
+        Row(modifier = Modifier.weight(1f).horizontalScroll(hScroll)) {
+            val startCol = if (freezeFirstCol) 1 else 0
+            for (cIdx in startCol until colCount) {
+                SpreadsheetCellBox(
+                    rIdx = rIdx,
+                    cIdx = cIdx,
+                    raw = row.getOrNull(cIdx).orEmpty(),
+                    cellWidth = colWidthProvider(cIdx),
+                    isSelected = rIdx == selectedRow && cIdx == selectedCol,
+                    currentSheet = currentSheet,
+                    workbook = workbook,
+                    evalCache = evalCache,
+                    prefs = prefs,
+                    isPro = isPro,
+                    condColBounds = condColBounds,
+                    onSelect = onSelect
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpreadsheetCellBox(
+    rIdx: Int,
+    cIdx: Int,
+    raw: String,
+    cellWidth: androidx.compose.ui.unit.Dp,
+    isSelected: Boolean,
+    currentSheet: SheetData,
+    workbook: WorkbookData,
+    evalCache: Map<String, String>,
+    prefs: UserPreferences,
+    isPro: Boolean,
+    condColBounds: Pair<Double, Double>?,
+    onSelect: (Int, Int) -> Unit
+) {
+    val style = currentSheet.cellStyles["$rIdx:$cIdx"]
+    val evaluated = remember(raw, evalCache, rIdx, cIdx) {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("=")) raw
+        else evalCache["${currentSheet.name}:$rIdx:$cIdx"]
+            ?: ExcelProEngine.evaluateCell(raw, currentSheet, workbook, 0, rIdx, cIdx)
+    }
+    val display = remember(evaluated, style, isPro) {
+        if (isPro) ExcelProEngine.formatCellForDisplay(evaluated, style) else evaluated
+    }
+    val numVal = evaluated.replace(",", ".").toDoubleOrNull()
+
+    val cf = currentSheet.conditionalFormat
+    val cfApplies = isPro && rIdx > 0 && numVal != null &&
+        cf.mode != ConditionalFormatMode.NONE &&
+        (cf.columnIndex == -1 || cf.columnIndex == cIdx)
+
+    var dataBarFrac = 0f
+    val condBg: Color? = if (cfApplies && numVal != null) {
+        when (cf.mode) {
+            ConditionalFormatMode.HEATMAP -> {
+                val (mn, mx) = condColBounds ?: (0.0 to 1.0)
+                val t = if (mx > mn) ((numVal - mn) / (mx - mn)).toFloat().coerceIn(0f, 1f) else 0.5f
+                when {
+                    t < 0.33f -> Color(0xFFFADBD8).copy(alpha = 0.65f)
+                    t < 0.66f -> Color(0xFFFBF3C1).copy(alpha = 0.65f)
+                    else -> Color(0xFFD7EFE0).copy(alpha = 0.72f)
                 }
+            }
+            ConditionalFormatMode.DATA_BARS -> {
+                val (mn, mx) = condColBounds ?: (0.0 to 1.0)
+                val span = max(mx - minOf(0.0, mn), 1.0)
+                dataBarFrac = (numVal.coerceAtLeast(0.0) / span).toFloat().coerceIn(0f, 1f)
+                null
+            }
+            ConditionalFormatMode.HIGHLIGHT_GT -> {
+                if (numVal > cf.threshold) Color(0xFFD7EFE0).copy(alpha = 0.75f) else null
+            }
+            ConditionalFormatMode.HIGHLIGHT_LT -> {
+                if (numVal < cf.threshold) Color(0xFFFADBD8).copy(alpha = 0.75f) else null
+            }
+            ConditionalFormatMode.NONE -> null
+        }
+    } else null
+
+    val explicitFill = if (isPro && !style?.fillColorHex.isNullOrBlank()) {
+        parseHexColorSafe(style!!.fillColorHex)
+    } else null
+
+    val cellBg = condBg
+        ?: explicitFill
+        ?: if (rIdx == 0) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surfaceContainerLowest
+
+    val textAlign = when (style?.align) {
+        CellHorizontalAlign.CENTER -> TextAlign.Center
+        CellHorizontalAlign.RIGHT -> TextAlign.End
+        CellHorizontalAlign.LEFT -> TextAlign.Start
+        else -> if (numVal != null && rIdx > 0) TextAlign.End else TextAlign.Start
+    }
+    val contentAlign = when (textAlign) {
+        TextAlign.Center -> Alignment.Center
+        TextAlign.End -> Alignment.CenterEnd
+        else -> Alignment.CenterStart
+    }
+
+    Surface(
+        border = BorderStroke(
+            width = if (isSelected) 2.dp else 0.5.dp,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
+        color = cellBg,
+        modifier = Modifier
+            .width(cellWidth)
+            .height(42.dp)
+            .clickable { onSelect(rIdx, cIdx) }
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (dataBarFrac > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(dataBarFrac)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
+                )
+            }
+            Box(
+                modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+                contentAlignment = contentAlign
+            ) {
+                Text(
+                    text = display,
+                    fontFamily = if (raw.startsWith("=") || numVal != null) prefs.codeFont.fontFamily else prefs.readerFont.fontFamily,
+                    fontWeight = if (rIdx == 0 || raw.startsWith("=") || style?.bold == true) FontWeight.SemiBold else FontWeight.Normal,
+                    fontStyle = if (style?.italic == true) FontStyle.Italic else FontStyle.Normal,
+                    color = if (evaluated.startsWith("#")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = textAlign,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

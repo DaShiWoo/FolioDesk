@@ -61,13 +61,21 @@ data class PivotTableConfig(
     val valueFieldCol: Int = 1,
     val aggregation: PivotAggregation = PivotAggregation.SUM,
     val filterFieldCol: Int? = null,
-    val filterValue: String? = null
+    val filterValue: String? = null,
+    val sourceRange: String? = null
 )
 
 data class PivotResult(
     val headers: List<String>,
     val rows: List<List<String>>,
     val grandTotalRow: List<String>
+)
+
+data class CellTarget(
+    val sheetIndex: Int,
+    val row: Int,
+    val col: Int,
+    val label: String = ""
 )
 
 enum class ChartKind(val labelUk: String, val labelEn: String) {
@@ -133,7 +141,10 @@ object ExcelProEngine {
         FormulaTemplateItem("Finance", "FV", "=FV(0.08/12, 12, -500, -1000)", "Майбутня вартість", "Future investment value"),
         FormulaTemplateItem("Finance", "NPV", "=NPV(0.1, B2:B6)", "Чиста приведена вартість", "Net present value"),
         FormulaTemplateItem("Date", "TODAY", "=TODAY()", "Сьогоднішня дата", "Current date"),
-        FormulaTemplateItem("Date", "YEAR / MONTH", "=YEAR(TODAY())", "Рік / Місяць / День", "Extract year/month/day")
+        FormulaTemplateItem("Date", "YEAR / MONTH", "=YEAR(TODAY())", "Рік / Місяць / День", "Extract year/month/day"),
+        FormulaTemplateItem("Math", "SUMIFS", "=SUMIFS(C2:C20, A2:A20, \"Категорія\", B2:B20, \">0\")", "Сума за кількома умовами", "Multi-criteria sum"),
+        FormulaTemplateItem("Math", "SUBTOTAL", "=SUBTOTAL(9, B2:B20)", "Проміжний підсумок", "Subtotal (9=SUM, 1=AVG)"),
+        FormulaTemplateItem("Date", "DATE / DATEDIF", "=DATEDIF(\"2025-01-01\", TODAY(), \"D\")", "Різниця між датами", "Days/months/years between dates")
     )
 
     // ===================== FORMULA EVALUATION =====================
@@ -149,12 +160,14 @@ object ExcelProEngine {
         "SUM", "AVERAGE", "AVG", "MIN", "MAX", "COUNT", "COUNTA", "COUNTBLANK", "PRODUCT",
         "MEDIAN", "STDEV", "STDEV.S", "VAR", "VAR.S", "LARGE", "SMALL", "PERCENTILE", "RANK",
         "ABS", "SQRT", "POWER", "MOD", "INT", "ROUND", "ROUNDUP", "ROUNDDOWN", "PI", "RAND",
-        "SUMPRODUCT", "COUNTIF", "SUMIF", "AVERAGEIF", "SUMIFS", "COUNTIFS",
+        "SUMPRODUCT", "COUNTIF", "SUMIF", "AVERAGEIF", "SUMIFS", "COUNTIFS", "AVERAGEIFS",
+        "MAXIFS", "MINIFS", "SUBTOTAL",
         "IF", "IFS", "AND", "OR", "NOT", "XOR", "IFERROR", "IFNA", "ISBLANK", "ISNUMBER", "ISTEXT",
-        "VLOOKUP", "HLOOKUP", "XLOOKUP", "INDEX", "MATCH", "CHOOSE",
+        "ISERR", "ISNA", "N",
+        "VLOOKUP", "HLOOKUP", "XLOOKUP", "INDEX", "MATCH", "CHOOSE", "ROW", "COLUMN",
         "CONCAT", "CONCATENATE", "TEXTJOIN", "LEFT", "RIGHT", "MID", "LEN", "TRIM",
         "UPPER", "LOWER", "PROPER", "FIND", "SEARCH", "SUBSTITUTE", "VALUE",
-        "PMT", "FV", "PV", "NPV", "TODAY", "NOW", "YEAR", "MONTH", "DAY"
+        "PMT", "FV", "PV", "NPV", "TODAY", "NOW", "YEAR", "MONTH", "DAY", "DATE", "EOMONTH", "DATEDIF"
     )
 
     fun canEvaluateFormula(rawFormula: String): Boolean {
@@ -174,19 +187,48 @@ object ExcelProEngine {
         rawValue: String,
         sheet: SheetData,
         workbook: WorkbookData? = null,
-        depth: Int = 0
+        depth: Int = 0,
+        rowIdx: Int = -1,
+        colIdx: Int = -1,
+        evalCache: MutableMap<String, String>? = null
     ): String {
         val trimmed = rawValue.trim()
         if (!trimmed.startsWith("=")) return rawValue
         if (depth > 14) return "#REF!"
+        val cacheKey = if (rowIdx >= 0 && colIdx >= 0) "${sheet.name}:$rowIdx:$colIdx" else null
+        if (cacheKey != null && evalCache != null) {
+            evalCache[cacheKey]?.let { return it }
+        }
         val expr = trimmed.drop(1).trim()
         if (expr.isEmpty()) return ""
         val result = runCatching {
-            val parser = FormulaParser(expr, sheet, workbook, depth)
-            val v = parser.parseExpression()
-            v
+            val parser = FormulaParser(expr, sheet, workbook, depth, rowIdx, colIdx, evalCache)
+            parser.parseExpression()
         }.getOrElse { EvalVal.Err("#ERR!") }
-        return valToDisplayString(result)
+        var out = valToDisplayString(result)
+        if ((out == "#NAME?" || out == "#ERR!") && rowIdx >= 0 && colIdx >= 0) {
+            val cached = sheet.cachedValues["$rowIdx:$colIdx"]
+            if (!cached.isNullOrBlank()) out = cached
+        }
+        if (cacheKey != null && evalCache != null && depth == 0) {
+            evalCache[cacheKey] = out
+        }
+        return out
+    }
+
+    fun precomputeSheetCache(
+        sheet: SheetData,
+        workbook: WorkbookData?
+    ): Map<String, String> {
+        val cache = HashMap<String, String>(sheet.rows.size * 2)
+        sheet.rows.forEachIndexed { rIdx, row ->
+            row.forEachIndexed { cIdx, raw ->
+                if (raw.trimStart().startsWith("=")) {
+                    evaluateCell(raw, sheet, workbook, 0, rIdx, cIdx, cache)
+                }
+            }
+        }
+        return cache
     }
 
     fun formatCellForDisplay(
@@ -251,7 +293,10 @@ object ExcelProEngine {
         private val input: String,
         private val activeSheet: SheetData,
         private val workbook: WorkbookData?,
-        private val depth: Int
+        private val depth: Int,
+        private val currentRowIdx: Int = -1,
+        private val currentColIdx: Int = -1,
+        private val evalCache: MutableMap<String, String>? = null
     ) {
         private var pos = 0
 
@@ -458,6 +503,15 @@ object ExcelProEngine {
                 if (ident.equals("TRUE", true)) return EvalVal.Bool(true)
                 if (ident.equals("FALSE", true)) return EvalVal.Bool(false)
 
+                // Workbook Named Range / Defined Name (single-cell or constant)
+                val namedTarget = workbook?.namedRanges?.entries
+                    ?.firstOrNull { it.key.equals(ident, ignoreCase = true) }
+                    ?.value
+                if (!namedTarget.isNullOrBlank()) {
+                    val expr = namedTarget.trim().removePrefix("=")
+                    return FormulaParser(expr, activeSheet, workbook, depth + 1, currentRowIdx, currentColIdx, evalCache).parseExpression()
+                }
+
                 // Cell ref A1 or $A$1
                 return resolveSingleCell(ident.replace("$", ""), activeSheet)
             }
@@ -506,7 +560,7 @@ object ExcelProEngine {
 
         private fun evalArg(arg: String): EvalVal {
             if (arg.isBlank()) return EvalVal.Str("")
-            return FormulaParser(arg, activeSheet, workbook, depth).parseExpression()
+            return FormulaParser(arg, activeSheet, workbook, depth, currentRowIdx, currentColIdx, evalCache).parseExpression()
         }
 
         private fun resolveSingleCell(ref: String, sheet: SheetData): EvalVal {
@@ -514,14 +568,14 @@ object ExcelProEngine {
             val c = OfficeDocumentEngine.colNameToIndex(m.groupValues[1])
             val r = m.groupValues[2].toInt() - 1
             val raw = sheet.rows.getOrNull(r)?.getOrNull(c).orEmpty()
-            return rawCellToEvalVal(raw, sheet)
+            return rawCellToEvalVal(raw, sheet, r, c)
         }
 
-        private fun rawCellToEvalVal(raw: String, sheet: SheetData): EvalVal {
+        private fun rawCellToEvalVal(raw: String, sheet: SheetData, r: Int = -1, c: Int = -1): EvalVal {
             val t = raw.trim()
             if (t.isEmpty()) return EvalVal.Str("")
             val evaluated = if (t.startsWith("=")) {
-                evaluateCell(t, sheet, workbook, depth + 1)
+                evaluateCell(t, sheet, workbook, depth + 1, r, c, evalCache)
             } else t
             if (evaluated.startsWith("#")) return EvalVal.Err(evaluated)
             if (evaluated.equals("TRUE", true)) return EvalVal.Bool(true)
@@ -531,7 +585,13 @@ object ExcelProEngine {
         }
 
         private fun resolveRangeMatrix(rangeExpr: String): List<List<EvalVal>>? {
-            val trimmed = rangeExpr.trim()
+            var trimmed = rangeExpr.trim()
+            // Expand named range if matches
+            workbook?.namedRanges?.entries
+                ?.firstOrNull { it.key.equals(trimmed, ignoreCase = true) }
+                ?.value
+                ?.let { trimmed = it.trim().removePrefix("=") }
+
             var targetSheet = activeSheet
             var body = trimmed
             val bangIdx = trimmed.indexOf('!')
@@ -556,7 +616,7 @@ object ExcelProEngine {
             return (rMin..rMax).map { r ->
                 (cMin..cMax).map { c ->
                     val raw = targetSheet.rows.getOrNull(r)?.getOrNull(c).orEmpty()
-                    rawCellToEvalVal(raw, targetSheet)
+                    rawCellToEvalVal(raw, targetSheet, r, c)
                 }
             }
         }
@@ -808,6 +868,62 @@ object ExcelProEngine {
                 }
                 EvalVal.Num(count.toDouble())
             }
+            "AVERAGEIFS" -> {
+                if (args.size < 3) return EvalVal.Err("#VALUE!")
+                val avgVals = collectFlatValues(listOf(args[0]))
+                val pairs = mutableListOf<Pair<List<EvalVal>, EvalVal>>()
+                var i = 1
+                while (i + 1 < args.size) {
+                    pairs.add(collectFlatValues(listOf(args[i])) to evalArg(args[i + 1]))
+                    i += 2
+                }
+                var sum = 0.0
+                var cnt = 0
+                for (rowIdx in avgVals.indices) {
+                    if (pairs.all { (range, crit) -> matchesCriteria(range.getOrElse(rowIdx) { EvalVal.Str("") }, crit) }) {
+                        val n = toNumber(avgVals[rowIdx])
+                        if (n != null) { sum += n; cnt++ }
+                    }
+                }
+                if (cnt == 0) EvalVal.Err("#DIV/0!") else EvalVal.Num(sum / cnt)
+            }
+            "MAXIFS", "MINIFS" -> {
+                if (args.size < 3) return EvalVal.Err("#VALUE!")
+                val targetVals = collectFlatValues(listOf(args[0]))
+                val pairs = mutableListOf<Pair<List<EvalVal>, EvalVal>>()
+                var i = 1
+                while (i + 1 < args.size) {
+                    pairs.add(collectFlatValues(listOf(args[i])) to evalArg(args[i + 1]))
+                    i += 2
+                }
+                val matched = mutableListOf<Double>()
+                for (rowIdx in targetVals.indices) {
+                    if (pairs.all { (range, crit) -> matchesCriteria(range.getOrElse(rowIdx) { EvalVal.Str("") }, crit) }) {
+                        toNumber(targetVals[rowIdx])?.let { matched.add(it) }
+                    }
+                }
+                if (matched.isEmpty()) EvalVal.Num(0.0)
+                else EvalVal.Num(if (fn == "MAXIFS") matched.maxOrNull() ?: 0.0 else matched.minOrNull() ?: 0.0)
+            }
+            "SUBTOTAL" -> {
+                val funcCode = (toNumber(evalArg(args.getOrElse(0) { "9" }))?.toInt() ?: 9) % 100
+                val rest = args.drop(1)
+                when (funcCode) {
+                    1 -> {
+                        val nums = collectNumbers(rest)
+                        if (nums.isEmpty()) EvalVal.Err("#DIV/0!") else EvalVal.Num(nums.average())
+                    }
+                    2 -> EvalVal.Num(collectNumbers(rest).size.toDouble())
+                    3 -> EvalVal.Num(collectFlatValues(rest).count { toStr(it).isNotBlank() }.toDouble())
+                    4 -> EvalVal.Num(collectNumbers(rest).maxOrNull() ?: 0.0)
+                    5 -> EvalVal.Num(collectNumbers(rest).minOrNull() ?: 0.0)
+                    6 -> {
+                        val nums = collectNumbers(rest)
+                        EvalVal.Num(if (nums.isEmpty()) 0.0 else nums.fold(1.0) { acc, d -> acc * d })
+                    }
+                    else -> EvalVal.Num(collectNumbers(rest).sum()) // 9 = SUM
+                }
+            }
 
             // ===== LOGICAL =====
             "IF" -> {
@@ -840,6 +956,15 @@ object ExcelProEngine {
             "ISBLANK" -> EvalVal.Bool(toStr(evalArg(args.getOrElse(0) { "" })).isBlank())
             "ISNUMBER" -> EvalVal.Bool(evalArg(args.getOrElse(0) { "" }) is EvalVal.Num)
             "ISTEXT" -> EvalVal.Bool(evalArg(args.getOrElse(0) { "" }) is EvalVal.Str)
+            "ISNA" -> {
+                val v = evalArg(args.getOrElse(0) { "" })
+                EvalVal.Bool(v is EvalVal.Err && v.code == "#N/A")
+            }
+            "ISERR" -> {
+                val v = evalArg(args.getOrElse(0) { "" })
+                EvalVal.Bool(v is EvalVal.Err && v.code != "#N/A")
+            }
+            "N" -> EvalVal.Num(toNumber(evalArg(args.getOrElse(0) { "0" })) ?: 0.0)
 
             // ===== LOOKUP & REFERENCE =====
             "VLOOKUP" -> {
@@ -885,6 +1010,24 @@ object ExcelProEngine {
             "CHOOSE" -> {
                 val idx = toNumber(evalArg(args.getOrElse(0) { "1" }))?.toInt() ?: 1
                 if (idx in 1 until args.size) evalArg(args[idx]) else EvalVal.Err("#VALUE!")
+            }
+            "ROW" -> {
+                val arg = args.firstOrNull()?.trim().orEmpty()
+                if (arg.isEmpty()) EvalVal.Num(((currentRowIdx.coerceAtLeast(0)) + 1).toDouble())
+                else {
+                    val m = Regex("(?:.*!)?\\$?[A-Za-z]+\\$?(\\d+).*").matchEntire(arg)
+                    EvalVal.Num((m?.groupValues?.get(1)?.toIntOrNull() ?: (currentRowIdx + 1).coerceAtLeast(1)).toDouble())
+                }
+            }
+            "COLUMN" -> {
+                val arg = args.firstOrNull()?.trim().orEmpty()
+                if (arg.isEmpty()) EvalVal.Num(((currentColIdx.coerceAtLeast(0)) + 1).toDouble())
+                else {
+                    val m = Regex("(?:.*!)?\\$?([A-Za-z]+)\\$?\\d+.*").matchEntire(arg)
+                    val idx = m?.groupValues?.get(1)?.let { OfficeDocumentEngine.colNameToIndex(it) + 1 }
+                        ?: (currentColIdx + 1).coerceAtLeast(1)
+                    EvalVal.Num(idx.toDouble())
+                }
             }
 
             // ===== TEXT =====
@@ -1013,8 +1156,61 @@ object ExcelProEngine {
                     ?: Calendar.getInstance().get(Calendar.DAY_OF_MONTH)
                 EvalVal.Num(d.toDouble())
             }
+            "DATE" -> {
+                val y = toNumber(evalArg(args.getOrElse(0) { "2025" }))?.toInt() ?: 2025
+                val m = toNumber(evalArg(args.getOrElse(1) { "1" }))?.toInt() ?: 1
+                val d = toNumber(evalArg(args.getOrElse(2) { "1" }))?.toInt() ?: 1
+                val cal = Calendar.getInstance().apply {
+                    clear()
+                    set(y, m - 1, d)
+                }
+                EvalVal.Str(
+                    String.format(
+                        Locale.US, "%04d-%02d-%02d",
+                        cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH)
+                    )
+                )
+            }
+            "EOMONTH" -> {
+                val base = parseIsoCalendar(toStr(evalArg(args.getOrElse(0) { "" }))) ?: Calendar.getInstance()
+                val months = toNumber(evalArg(args.getOrElse(1) { "0" }))?.toInt() ?: 0
+                base.add(Calendar.MONTH, months)
+                base.set(Calendar.DAY_OF_MONTH, base.getActualMaximum(Calendar.DAY_OF_MONTH))
+                EvalVal.Str(
+                    String.format(
+                        Locale.US, "%04d-%02d-%02d",
+                        base.get(Calendar.YEAR), base.get(Calendar.MONTH) + 1, base.get(Calendar.DAY_OF_MONTH)
+                    )
+                )
+            }
+            "DATEDIF" -> {
+                val c1 = parseIsoCalendar(toStr(evalArg(args.getOrElse(0) { "" }))) ?: return EvalVal.Err("#VALUE!")
+                val c2 = parseIsoCalendar(toStr(evalArg(args.getOrElse(1) { "" }))) ?: return EvalVal.Err("#VALUE!")
+                val unit = toStr(evalArg(args.getOrElse(2) { "D" })).trim().uppercase(Locale.US)
+                val days = ((c2.timeInMillis - c1.timeInMillis) / 86_400_000L).toDouble()
+                when (unit) {
+                    "Y" -> EvalVal.Num(((c2.get(Calendar.YEAR) - c1.get(Calendar.YEAR))).toDouble())
+                    "M" -> {
+                        val ym = (c2.get(Calendar.YEAR) - c1.get(Calendar.YEAR)) * 12 +
+                            (c2.get(Calendar.MONTH) - c1.get(Calendar.MONTH))
+                        EvalVal.Num(ym.toDouble())
+                    }
+                    else -> EvalVal.Num(days)
+                }
+            }
 
             else -> EvalVal.Err("#NAME?")
+        }
+
+        private fun parseIsoCalendar(raw: String): Calendar? {
+            val m = Regex("(\\d{4})-(\\d{1,2})-(\\d{1,2})").find(raw.trim()) ?: return null
+            val y = m.groupValues[1].toIntOrNull() ?: return null
+            val mo = m.groupValues[2].toIntOrNull() ?: return null
+            val d = m.groupValues[3].toIntOrNull() ?: return null
+            return Calendar.getInstance().apply {
+                clear()
+                set(y, (mo - 1).coerceIn(0, 11), d.coerceIn(1, 31))
+            }
         }
     }
 
@@ -1024,21 +1220,33 @@ object ExcelProEngine {
         sourceSheet: SheetData,
         workbook: WorkbookData?,
         config: PivotTableConfig,
-        isUk: Boolean
+        isUk: Boolean,
+        evalCache: Map<String, String>? = null
     ): PivotResult {
-        if (sourceSheet.rows.size < 2) {
+        val scopedRows = if (!config.sourceRange.isNullOrBlank()) {
+            sliceRowsByRange(sourceSheet.rows, config.sourceRange) ?: sourceSheet.rows
+        } else {
+            sourceSheet.rows
+        }
+        if (scopedRows.size < 2) {
             return PivotResult(
                 headers = listOf(if (isUk) "Недостатньо даних" else "Not enough rows"),
                 rows = emptyList(),
                 grandTotalRow = emptyList()
             )
         }
-        val headerRow = sourceSheet.rows.first()
-        val dataRows = sourceSheet.rows.drop(1).filter { row -> row.any { it.isNotBlank() } }
+        val headerRow = scopedRows.first()
+        val dataRows = scopedRows.drop(1).filter { row -> row.any { it.isNotBlank() } }
 
-        // Evaluate all cells once so Pivot respects formulas!
-        val evalRows = dataRows.map { row ->
-            row.map { cell -> evaluateCell(cell, sourceSheet, workbook) }
+        // Evaluate all cells once (with optional memoized cache) so Pivot respects formulas!
+        val evalRows = dataRows.mapIndexed { idx, row ->
+            val actualRow = idx + 1
+            row.mapIndexed { colIdx, cell ->
+                val trimmed = cell.trim()
+                if (!trimmed.startsWith("=")) cell
+                else evalCache?.get("${sourceSheet.name}:$actualRow:$colIdx")
+                    ?: evaluateCell(cell, sourceSheet, workbook, 0, actualRow, colIdx)
+            }
         }.filter { row ->
             val fCol = config.filterFieldCol
             val fVal = config.filterValue
@@ -1224,12 +1432,16 @@ object ExcelProEngine {
     fun columnQuickStats(
         sheet: SheetData,
         workbook: WorkbookData?,
-        colIndex: Int
+        colIndex: Int,
+        evalCache: Map<String, String>? = null
     ): Map<String, String> {
-        val nums = sheet.rows.drop(1).mapNotNull { row ->
-            evaluateCell(row.getOrNull(colIndex).orEmpty(), sheet, workbook)
-                .replace(",", ".")
-                .toDoubleOrNull()
+        val nums = sheet.rows.drop(1).mapIndexedNotNull { idx, row ->
+            val raw = row.getOrNull(colIndex).orEmpty()
+            val evaluated = if (raw.trimStart().startsWith("=")) {
+                evalCache?.get("${sheet.name}:${idx + 1}:$colIndex")
+                    ?: evaluateCell(raw, sheet, workbook, 0, idx + 1, colIndex)
+            } else raw
+            evaluated.replace(",", ".").toDoubleOrNull()
         }
         if (nums.isEmpty()) return emptyMap()
         return linkedMapOf(
@@ -1239,5 +1451,270 @@ object ExcelProEngine {
             "MIN" to formatDouble(nums.minOrNull() ?: 0.0),
             "MAX" to formatDouble(nums.maxOrNull() ?: 0.0)
         )
+    }
+
+    // ===================== HEAVY WORKBOOK & GRID NAVIGATION HELPERS =====================
+
+    fun excelSerialToIsoDate(serial: Double): String {
+        if (serial < 1.0 || serial > 2958465.0) return formatDouble(serial)
+        val wholeDays = floor(serial).toInt()
+        val adjustedDays = if (wholeDays > 59) wholeDays - 1 else wholeDays
+        val cal = Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            clear()
+            set(1899, Calendar.DECEMBER, 31)
+            add(Calendar.DAY_OF_YEAR, adjustedDays)
+        }
+        val dateStr = String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH)
+        )
+        val frac = serial - wholeDays
+        if (frac > 0.0005 && frac < 0.9995) {
+            val totalMin = round(frac * 24.0 * 60.0).toInt().coerceIn(0, 1439)
+            val hh = totalMin / 60
+            val mm = totalMin % 60
+            return String.format(Locale.US, "%s %02d:%02d", dateStr, hh, mm)
+        }
+        return dateStr
+    }
+
+    /**
+     * Shifts relative cell references inside an OOXML shared formula by (deltaRow, deltaCol)
+     * while preserving `$A$1`, `$A1`, `A$1` absolute locks, function names, and string literals.
+     */
+    fun shiftFormulaReferences(formulaBody: String, deltaRow: Int, deltaCol: Int): String {
+        if (deltaRow == 0 && deltaCol == 0) return formulaBody
+        val out = StringBuilder(formulaBody.length + 12)
+        var i = 0
+        var inString = false
+        val refRegex = Regex("^(\\\$?)([A-Za-z]{1,3})(\\\$?)(\\d+)(?!\\s*\\()")
+        while (i < formulaBody.length) {
+            val ch = formulaBody[i]
+            if (ch == '"') {
+                inString = !inString
+                out.append(ch)
+                i++
+                continue
+            }
+            if (inString) {
+                out.append(ch)
+                i++
+                continue
+            }
+            // Only match cell ref at token boundary
+            val prevIsIdent = i > 0 && (formulaBody[i - 1].isLetterOrDigit() || formulaBody[i - 1] == '_')
+            if (!prevIsIdent) {
+                val m = refRegex.find(formulaBody.substring(i))
+                if (m != null) {
+                    val colLock = m.groupValues[1]
+                    val colLetters = m.groupValues[2]
+                    val rowLock = m.groupValues[3]
+                    val rowNum = m.groupValues[4].toIntOrNull()
+                    if (rowNum != null && rowNum >= 1) {
+                        val nextColIdx = if (colLock == "$") {
+                            OfficeDocumentEngine.colNameToIndex(colLetters)
+                        } else {
+                            (OfficeDocumentEngine.colNameToIndex(colLetters) + deltaCol).coerceAtLeast(0)
+                        }
+                        val nextRowNum = if (rowLock == "$") {
+                            rowNum
+                        } else {
+                            (rowNum + deltaRow).coerceAtLeast(1)
+                        }
+                        out.append(colLock)
+                            .append(OfficeDocumentEngine.colIndexToName(nextColIdx))
+                            .append(rowLock)
+                            .append(nextRowNum)
+                        i += m.value.length
+                        continue
+                    }
+                }
+            }
+            out.append(ch)
+            i++
+        }
+        return out.toString()
+    }
+
+    private fun sliceRowsByRange(rows: List<List<String>>, rangeRef: String): List<List<String>>? {
+        val body = rangeRef.substringAfter('!').replace("$", "").trim()
+        val parts = body.split(":")
+        if (parts.size != 2) return null
+        val sM = Regex("^([A-Za-z]+)(\\d+)$").matchEntire(parts[0].trim()) ?: return null
+        val eM = Regex("^([A-Za-z]+)(\\d+)$").matchEntire(parts[1].trim()) ?: return null
+        val c1 = OfficeDocumentEngine.colNameToIndex(sM.groupValues[1])
+        val r1 = (sM.groupValues[2].toInt() - 1).coerceAtLeast(0)
+        val c2 = OfficeDocumentEngine.colNameToIndex(eM.groupValues[1])
+        val r2 = (eM.groupValues[2].toInt() - 1).coerceAtMost(rows.lastIndex)
+        if (r1 > r2 || c1 > c2 || r1 > rows.lastIndex) return null
+        return (r1..r2).map { r ->
+            val row = rows[r]
+            (c1..c2).map { c -> row.getOrNull(c).orEmpty() }
+        }
+    }
+
+    fun buildPivotFromNativeMeta(
+        meta: NativePivotTableInfo,
+        workbook: WorkbookData,
+        fallbackSheet: SheetData,
+        isUk: Boolean
+    ): PivotResult {
+        val srcSheet = if (meta.sourceSheet.isNotBlank()) {
+            workbook.sheets.firstOrNull { it.name.equals(meta.sourceSheet, ignoreCase = true) } ?: fallbackSheet
+        } else {
+            val bangSheet = meta.sourceRef.substringBefore('!', "").trim('\'')
+            if (bangSheet.isNotBlank()) {
+                workbook.sheets.firstOrNull { it.name.equals(bangSheet, ignoreCase = true) } ?: fallbackSheet
+            } else fallbackSheet
+        }
+        val scopedRef = meta.sourceRef.substringAfter('!', meta.sourceRef).takeIf { it.contains(':') }
+        val headerRow = (if (scopedRef != null) sliceRowsByRange(srcSheet.rows, scopedRef)?.firstOrNull() else srcSheet.rows.firstOrNull()).orEmpty()
+
+        fun resolveColIdx(explicitIdx: List<Int>, fieldNames: List<String>, defaultIdx: Int): Int {
+            explicitIdx.firstOrNull()?.takeIf { it >= 0 }?.let { return it }
+            fieldNames.firstOrNull()?.let { fname ->
+                val idx = headerRow.indexOfFirst { it.equals(fname, ignoreCase = true) }
+                if (idx >= 0) return idx
+            }
+            return defaultIdx
+        }
+
+        val rowCol = resolveColIdx(meta.rowFieldIndices, meta.rowFields, 0)
+        val colCol = if (meta.columnFields.isNotEmpty() || meta.colFieldIndices.isNotEmpty()) {
+            resolveColIdx(meta.colFieldIndices, meta.columnFields, 1).takeIf { it != rowCol }
+        } else null
+        val valCol = resolveColIdx(meta.dataFieldIndices, meta.dataFields, (headerRow.lastIndex).coerceAtLeast(1))
+
+        return buildPivotTable(
+            sourceSheet = srcSheet,
+            workbook = workbook,
+            config = PivotTableConfig(
+                rowFieldCol = rowCol,
+                columnFieldCol = colCol,
+                valueFieldCol = valCol,
+                aggregation = meta.aggregation,
+                sourceRange = scopedRef
+            ),
+            isUk = isUk
+        )
+    }
+
+    fun resolveNavigationTarget(
+        query: String,
+        workbook: WorkbookData,
+        currentSheetIndex: Int
+    ): CellTarget? {
+        val q = query.trim()
+        if (q.isEmpty()) return null
+
+        // 1. Named Range lookup
+        workbook.namedRanges.entries.firstOrNull { it.key.equals(q, ignoreCase = true) }?.let { (name, target) ->
+            val resolved = resolveNavigationTarget(target.removePrefix("="), workbook, currentSheetIndex)
+            if (resolved != null) return resolved.copy(label = "$name (${target.removePrefix("=")})")
+        }
+
+        // 2. Native Pivot Table lookup by name
+        workbook.sheets.forEachIndexed { sIdx, sheet ->
+            sheet.pivotTables.firstOrNull { it.name.equals(q, ignoreCase = true) }?.let { pivot ->
+                val refTopLeft = pivot.ref.substringBefore(':').ifBlank { "A1" }
+                val base = resolveNavigationTarget(refTopLeft, workbook, sIdx)
+                if (base != null) return base.copy(sheetIndex = sIdx, label = pivot.name)
+            }
+        }
+
+        // 3. Parse optional Sheet! prefix + cell/range ref
+        var targetSheetIdx = currentSheetIndex.coerceIn(0, (workbook.sheets.lastIndex).coerceAtLeast(0))
+        var cellPart = q
+        val bangIdx = q.indexOf('!')
+        if (bangIdx > 0) {
+            val sName = q.substring(0, bangIdx).trim('\'', ' ')
+            val matchedSheet = workbook.sheets.indexOfFirst { it.name.equals(sName, ignoreCase = true) }
+            if (matchedSheet >= 0) targetSheetIdx = matchedSheet
+            cellPart = q.substring(bangIdx + 1)
+        }
+
+        val firstCell = cellPart.substringBefore(':').replace("$", "").trim()
+        val m = Regex("^([A-Za-z]{1,3})(\\d+)$").matchEntire(firstCell) ?: return null
+        val sheet = workbook.sheets.getOrNull(targetSheetIdx) ?: return null
+        val col = OfficeDocumentEngine.colNameToIndex(m.groupValues[1])
+            .coerceIn(0, ((sheet.rows.maxOfOrNull { it.size } ?: 1) - 1).coerceAtLeast(0))
+        val row = (m.groupValues[2].toIntOrNull()?.minus(1) ?: 0)
+            .coerceIn(0, (sheet.rows.lastIndex).coerceAtLeast(0))
+        return CellTarget(targetSheetIdx, row, col, "${sheet.name}!${OfficeDocumentEngine.colIndexToName(col)}${row + 1}")
+    }
+
+    fun findNextNonEmptyCell(
+        sheet: SheetData,
+        fromRow: Int,
+        fromCol: Int,
+        dRow: Int,
+        dCol: Int
+    ): Pair<Int, Int> {
+        val maxRow = sheet.rows.lastIndex.coerceAtLeast(0)
+        val maxCol = ((sheet.rows.maxOfOrNull { it.size } ?: 1) - 1).coerceAtLeast(0)
+        var r = fromRow.coerceIn(0, maxRow)
+        var c = fromCol.coerceIn(0, maxCol)
+        if (dRow == 0 && dCol == 0) return r to c
+
+        fun hasVal(rr: Int, cc: Int): Boolean = sheet.rows.getOrNull(rr)?.getOrNull(cc)?.isNotBlank() == true
+
+        val curFilled = hasVal(r, c)
+        val nextR = (r + dRow).coerceIn(0, maxRow)
+        val nextC = (c + dCol).coerceIn(0, maxCol)
+        val nextFilled = hasVal(nextR, nextC)
+
+        if (curFilled && nextFilled) {
+            // Walk to edge of contiguous data block
+            while (true) {
+                val nr = r + dRow
+                val nc = c + dCol
+                if (nr !in 0..maxRow || nc !in 0..maxCol || !hasVal(nr, nc)) break
+                r = nr
+                c = nc
+            }
+            return r to c
+        }
+        // Jump across blank gap to next populated cell (or boundary edge)
+        r = nextR
+        c = nextC
+        while (r in 0..maxRow && c in 0..maxCol) {
+            if (hasVal(r, c)) return r to c
+            val nr = r + dRow
+            val nc = c + dCol
+            if (nr !in 0..maxRow || nc !in 0..maxCol) break
+            r = nr
+            c = nc
+        }
+        return r.coerceIn(0, maxRow) to c.coerceIn(0, maxCol)
+    }
+
+    fun findMatchingCells(
+        sheet: SheetData,
+        workbook: WorkbookData?,
+        query: String,
+        evalCache: Map<String, String>? = null,
+        maxResults: Int = 250
+    ): List<Pair<Int, Int>> {
+        val q = query.trim().lowercase(Locale.getDefault())
+        if (q.isEmpty()) return emptyList()
+        val matches = mutableListOf<Pair<Int, Int>>()
+        sheet.rows.forEachIndexed { rIdx, row ->
+            row.forEachIndexed { cIdx, raw ->
+                if (matches.size >= maxResults) return matches
+                val evaluated = if (raw.trimStart().startsWith("=")) {
+                    evalCache?.get("${sheet.name}:$rIdx:$cIdx")
+                        ?: evaluateCell(raw, sheet, workbook, 0, rIdx, cIdx)
+                } else raw
+                if (raw.lowercase(Locale.getDefault()).contains(q) ||
+                    evaluated.lowercase(Locale.getDefault()).contains(q)
+                ) {
+                    matches.add(rIdx to cIdx)
+                }
+            }
+        }
+        return matches
     }
 }
